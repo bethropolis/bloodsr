@@ -1,32 +1,57 @@
 {
   "name": "@bloodsr/web",
   "version": "0.1.0",
-  "description": "Tiny WebGPU/WebWorker runner for BloodSR .bsr super-resolution models (FP16 storage with automatic F32 fallback, CPU-WASM fallback).",
+  "description": "Tiny WebGPU/WebWorker 2x super-resolution runtime for .bsr models, with automatic FP32 and CPU-WASM fallback.",
   "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "keywords": [
+    "super-resolution",
+    "webgpu",
+    "wasm",
+    "upscaling",
+    "image-processing",
+    "bloodsr",
+    "bsr"
+  ],
+  "homepage": "https://github.com/bethropolis/bloodsr",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bethropolis/bloodsr.git",
+    "directory": "sdk/web"
+  },
+  "bugs": {
+    "url": "https://github.com/bethropolis/bloodsr/issues"
+  },
   "main": "./dist/index.js",
-  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./worker": "./dist/worker.js"
+    "./worker": "./dist/worker.js",
+    "./wasm": "./wasm/bloodsr_core.wasm"
   },
   "files": [
     "dist",
-    "wasm",
-    "src"
+    "wasm/bloodsr_core.wasm",
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
+    "prepack": "node -e \"const fs = require('node:fs'); const need = ['dist/index.js', 'dist/worker.js', 'dist/index.d.ts', 'wasm/bloodsr_core.wasm']; const missing = need.filter((f) => !fs.existsSync(f)); if (missing.length) { console.error('ERROR: missing build artifacts before pack/publish: ' + missing.join(', ') + '. Run ./scripts/build_web.sh from the repo root, then bun run types in sdk/web.'); process.exit(1); }\"",
     "build": "bash ../../scripts/build_web.sh",
     "types": "bun x tsc -p tsconfig.json",
+    "test:roundtrip": "bun test/bsr_format_roundtrip.mjs",
     "test:cpu": "bun test/smoke_cpu.mjs",
     "test:worker": "bun test/smoke_worker.mjs",
     "test:canary": "bun test/smoke_canary.mjs",
-    "test": "bun test/smoke_cpu.mjs && bun test/smoke_worker.mjs && bun test/smoke_canary.mjs"
+    "test": "bun test/bsr_format_roundtrip.mjs && bun test/smoke_cpu.mjs && bun test/smoke_worker.mjs && bun test/smoke_canary.mjs"
   },
-  "sideEffects": false,
   "devDependencies": {
     "@webgpu/types": "^0.1.74",
     "typescript": "^7.1.2"
