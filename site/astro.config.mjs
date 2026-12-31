@@ -5,7 +5,7 @@ import { defineConfig } from 'astro/config';
 export default defineConfig({
   output: 'static',
   compressHTML: true,
-  // Optional subpath deployment (e.g. GitHub Pages: BASE_PATH=/bloodsr/ bun run build).
+  // Optional subpath deployment (GitHub Pages defaults to /bloodsr/; override with ASTRO_BASE=/ for root).
   // Runtime asset URLs in src/scripts/demo.ts are built from import.meta.env.BASE_URL.
-  base: process.env.BASE_PATH || undefined,
+  base: process.env.ASTRO_BASE || process.env.BASE_PATH || "/bloodsr/",
 });
