@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
 // Direct Register-Tiled 3x3 Convolution (2x2 spatial pixels x 4 output channels per thread)

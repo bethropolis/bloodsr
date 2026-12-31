@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
 // 1x1 Convolution with optional ACCUM_INTO_DST for SPAN split-concat streaming.
