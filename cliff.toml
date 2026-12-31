@@ -47,7 +47,3 @@ skip_tags = ""
 ignore_tags = ""
 topo_order = false
 sort_commits = "newest"
-
-[remote.github]
-owner = "bethropolis"
-name = "bloodsr"
