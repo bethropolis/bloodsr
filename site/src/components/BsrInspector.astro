@@ -39,18 +39,18 @@ try {
 <section id="format">
   <div class="sec-head">
     <h2>02 / .bsr v1 Format</h2>
-    <span class="sec-note">16 KiB page-aligned &middot; F16/F32 sub-slabs &middot; driver canary &middot; CRC32C</span>
+    <span class="sec-note">16 KiB aligned &middot; F16/F32 slabs &middot; CRC32C</span>
   </div>
 
   <div class="zone-bar" role="tablist" aria-label="BSR zones">
     <button class="zone-cell" type="button" role="tab" data-zone="0" aria-selected="true" aria-controls="zone-panel-0">
-      <strong>Zone 0 &middot; Control</strong><span>128 B header, slots, tensors, ops</span>
+      <strong>Zone 0 &middot; Control</strong><span>Header, slots, tensors, ops</span>
     </button>
     <button class="zone-cell" type="button" role="tab" data-zone="1" aria-selected="false" aria-controls="zone-panel-1">
-      <strong>Zone 1 &middot; Weight Slab</strong><span>F16 weights + F32 params sub-slabs</span>
+      <strong>Zone 1 &middot; Weight Slab</strong><span>F16 weights + F32 params</span>
     </button>
     <button class="zone-cell" type="button" role="tab" data-zone="2" aria-selected="false" aria-controls="zone-panel-2">
-      <strong>Zone 2 &middot; Provenance</strong><span>license / creator / source JSON &middot; 8&times;8 driver canary</span>
+      <strong>Zone 2 &middot; Provenance</strong><span>License JSON + driver canary</span>
     </button>
   </div>
 
@@ -64,7 +64,7 @@ try {
     <div class="code-box">
       <div class="code-top">
         <span id="structLabel">docs/BSR_FORMAT_SPEC.md</span>
-        <button class="btn-ghost" type="button" id="copyStruct">Copy</button>
+        <button class="btn sm" type="button" id="copyStruct">Copy</button>
       </div>
       <pre id="structCode"></pre>
     </div>
@@ -73,8 +73,8 @@ try {
   <div class="zone-panel" id="zone-panel-1" role="tabpanel" data-zone-panel="1" hidden>
     <div class="code-box">
       <div class="code-top">
-        <span>Zone 1 &middot; F16_WEIGHTS / F32_PARAMS sub-slabs (example: bloodsr-synthetic-2x.bsr)</span>
-        <button class="btn-ghost" type="button" id="copyZone1">Copy</button>
+        <span>Zone 1 &middot; F16_WEIGHTS / F32_PARAMS sub-slabs</span>
+        <button class="btn sm" type="button" id="copyZone1">Copy</button>
       </div>
       <pre id="zone1Code"></pre>
     </div>
@@ -84,7 +84,7 @@ try {
     <div class="code-box">
       <div class="code-top">
         <span>Zone 2 &middot; {inspectedModel} metadata (live from file)</span>
-        <button class="btn-ghost" type="button" id="copyZone2">Copy</button>
+        <button class="btn sm" type="button" id="copyZone2">Copy</button>
       </div>
       <pre id="zone2Code">{zone2Json}</pre>
     </div>
@@ -111,9 +111,9 @@ try {
       </select>
     </label>
   </div>
-  <div class="kv-list" style="margin-top:16px;">
-    <div class="kv"><span>Estimated FP16 activation arena</span><span id="calcOut">—</span></div>
-    <div class="kv"><span>Tile grid</span><span id="calcGrid">—</span></div>
+  <div class="calc-summary">
+    <span id="calcOut">Arena: &mdash;</span>
+    <span class="muted" id="calcGrid">Grid: &mdash;</span>
   </div>
 </section>
 

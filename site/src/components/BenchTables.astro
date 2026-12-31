@@ -1,5 +1,5 @@
 ---
-import { courspanRows, hardwareRows, sizeRows, sizes, verificationRows } from "../data/metrics";
+import { courspanRows, sizeRows, sizes, verificationRows } from "../data/metrics";
 
 const sizeLimitBytes = 1024 * 1024;
 const libBytes = sizes.androidLib.bytes;
@@ -8,8 +8,8 @@ const libPct = Math.min(100, (libBytes / sizeLimitBytes) * 100);
 
 <section id="benchmarks">
   <div class="sec-head">
-    <h2>03 / Verified Parity, Latency &amp; Sizes</h2>
-    <span class="sec-note">Host Vulkan reference only &middot; physical phone measurements pending</span>
+    <h2>03 / Benchmarks &amp; Sizes</h2>
+    <span class="sec-note">Host Vulkan reference &middot; physical Android pending</span>
   </div>
 
   <div class="tbl-wrap">
@@ -17,12 +17,12 @@ const libPct = Math.min(100, (libBytes / sizeLimitBytes) * 100);
       <thead>
         <tr>
           <th>Model</th>
-          <th class="num">Train steps</th>
-          <th class="num">.bsr size</th>
-          <th class="num">Host warm median</th>
-          <th class="num">Activation arena</th>
+          <th class="num">Steps</th>
+          <th class="num">.bsr Size</th>
+          <th class="num">Warm Median</th>
+          <th class="num">Arena</th>
           <th class="num">Total VRAM</th>
-          <th class="num">Phys buffers</th>
+          <th class="num">Bufs</th>
         </tr>
       </thead>
       <tbody>
@@ -43,36 +43,22 @@ const libPct = Math.min(100, (libBytes / sizeLimitBytes) * 100);
     </table>
   </div>
   <p class="footnote">
-    Host Vulkan reference: 225&times;298 → 450&times;596 input, 3-trial median of 10 timed runs
-    after 5 warmup runs, FP16 storage with FP32 accumulation. These are desktop host
-    numbers, not phone-GPU claims. CourSPAN models are MIT and published at
-    <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>.
+    225&times;298 &rarr; 450&times;596 host Vulkan median (FP16 store, FP32 acc).
+    MIT weights at <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>.
   </p>
 
-  <div class="tbl-wrap" style="margin-top:32px;">
-    <table>
-      <thead>
-        <tr>
-          <th>Verification check</th>
-          <th class="num">Result</th>
-          <th>Notes</th>
-        </tr>
-      </thead>
-      <tbody>
-        {
-          verificationRows.map((row) => (
-            <tr>
-              <td>{row.target}</td>
-              <td class={`num${row.highlight ? " hi" : row.dim ? " dim" : ""}`}>{row.result}</td>
-              <td class="dim">{row.notes}</td>
-            </tr>
-          ))
-        }
-      </tbody>
-    </table>
+  <div class="verify-strip">
+    {
+      verificationRows.map((row) => (
+        <div class="verify-item">
+          <div class="vk">{row.label}</div>
+          <div class="vv">{row.result}</div>
+        </div>
+      ))
+    }
   </div>
 
-  <div class="tbl-wrap" style="margin-top:32px;">
+  <div class="tbl-wrap">
     <table>
       <thead>
         <tr>
@@ -103,28 +89,5 @@ const libPct = Math.min(100, (libBytes / sizeLimitBytes) * 100);
     <div class="size-meter-track">
       <div class="size-meter-fill" style={`width: ${libPct.toFixed(1)}%`}></div>
     </div>
-  </div>
-
-  <div class="tbl-wrap" style="margin-top:32px;">
-    <table>
-      <thead>
-        <tr>
-          <th>Hardware Path</th>
-          <th>Environment</th>
-          <th class="num">Evidence Scope</th>
-        </tr>
-      </thead>
-      <tbody>
-        {
-          hardwareRows.map((row) => (
-            <tr>
-              <td>{row.path}</td>
-              <td class={row.pending ? "pending" : "dim"}>{row.scope}</td>
-              <td class={`num ${row.pending ? "pending" : "dim"}`}>{row.use}</td>
-            </tr>
-          ))
-        }
-      </tbody>
-    </table>
   </div>
 </section>

@@ -4,6 +4,8 @@
 # files (never uploaded) or a CORS-enabled .bsr URL.
 # No COOP/COEP headers: the WASM core is single-threaded (no SharedArrayBuffer).
 
+/install.sh
+  Content-Type: text/plain; charset=utf-8
 /sdk/*
   Cache-Control: public, max-age=31536000, immutable
 /models/*

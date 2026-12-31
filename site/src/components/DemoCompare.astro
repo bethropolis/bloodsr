@@ -4,73 +4,87 @@
 <section id="demo">
   <div class="sec-head">
     <h2>01 / Tiling &amp; Compare</h2>
-    <span class="sec-note">100% local in-browser inference &middot; CourSPAN S2 (MIT) + bring your own .bsr &middot; no uploads</span>
+    <span class="sec-note">100% local in-browser &middot; zero uploads</span>
   </div>
 
-  <div class="controls demo-controls">
-    <div class="tab-row">
-      <label class="ctrl-label" for="demoModel">Model</label>
-      <select id="demoModel" class="ctrl-select" aria-label="Model">
-        <option value="courspan_32ch_4b_2tap_s2.bsr" selected>CourSPAN 2&times; S2 (32ch &times; 4b, 2-tap, MIT, 275.22 KiB)</option>
-        <option value="bloodsr-synthetic-2x.bsr">Engine smoke test (synthetic 2&times;, MIT, 35.3 KiB)</option>
-        <option id="customModelOption" value="__custom__" disabled>Custom .bsr</option>
-      </select>
+  <div class="demo-bar">
+    <div class="demo-bar-primary">
+      <div class="bar-group">
+        <button id="runBtn" class="btn-primary" type="button">Run 2&times;</button>
+        <button id="cancelBtn" class="btn" type="button" hidden disabled>Cancel</button>
+        <span class="bar-sep" aria-hidden="true"></span>
+        <label class="btn file-btn" title="Choose a local image">
+          Upload<input id="fileInput" type="file" accept="image/*" />
+        </label>
+        <button id="pasteBtn" class="btn" type="button" title="Paste image (Ctrl+V)">Paste</button>
+        <button id="peekBtn" class="btn" type="button" title="Hold to view 1&times; source (Space)">Hold 1&times;</button>
+        <button id="downloadBtn" class="btn" type="button" disabled>Download</button>
+      </div>
+
+      <div class="bar-group">
+        <select id="demoModel" class="ctrl-select" aria-label="Model">
+          <option value="courspan_32ch_4b_2tap_s2.bsr" selected>CourSPAN 2&times; S2 &middot; 275 KiB</option>
+          <option value="bloodsr-synthetic-2x.bsr">Synthetic 2&times; &middot; 35 KiB</option>
+          <option id="customModelOption" value="__custom__" disabled>Custom .bsr</option>
+        </select>
+        <button id="optionsToggle" class="btn" type="button" aria-expanded="false" aria-controls="demoOptionsDrawer">
+          <span class="options-dot" aria-hidden="true"></span>
+          <span id="optionsLabel">Options &#9662;</span>
+        </button>
+      </div>
     </div>
-    <div class="tab-row">
-      <label class="ctrl-label" for="demoBackend">Backend</label>
-      <select id="demoBackend" class="ctrl-select" aria-label="Backend">
-        <option value="auto" selected>Auto</option>
-        <option value="webgpu-f16">WebGPU f16</option>
-        <option value="webgpu-f32">WebGPU f32</option>
-        <option value="cpu">CPU-WASM</option>
-      </select>
-    </div>
-    <div class="tab-row">
-      <label class="ctrl-label" for="demoTile">Tile</label>
-      <select id="demoTile" class="ctrl-select" aria-label="Tile size">
-        <option value="auto" selected>Auto</option>
-        <option value="256">256</option>
-        <option value="512">512</option>
-      </select>
-      <label class="ctrl-check"><input id="haloToggle" type="checkbox"> Halo overlay (24 px)</label>
-    </div>
-    <div class="tab-row">
-      <label class="ctrl-label" for="sourceMagnify">1&times; display</label>
-      <select id="sourceMagnify" class="ctrl-select" aria-label="1x source magnification">
-        <option value="bilinear" selected>Bilinear</option>
-        <option value="nearest">Nearest</option>
-      </select>
+
+    <div class="demo-drawer" id="demoOptionsDrawer" hidden>
+      <div class="drawer-row">
+        <label class="inline-field">
+          <span class="ctrl-label">Backend</span>
+          <select id="demoBackend" class="ctrl-select" aria-label="Backend">
+            <option value="auto" selected>Auto</option>
+            <option value="webgpu-f16">WebGPU f16</option>
+            <option value="webgpu-f32">WebGPU f32</option>
+            <option value="cpu">CPU-WASM</option>
+          </select>
+        </label>
+        <label class="inline-field">
+          <span class="ctrl-label">Tile</span>
+          <select id="demoTile" class="ctrl-select" aria-label="Tile size">
+            <option value="auto" selected>Auto</option>
+            <option value="256">256 px</option>
+            <option value="512">512 px</option>
+          </select>
+        </label>
+        <label class="inline-field">
+          <span class="ctrl-label">1&times; View</span>
+          <select id="sourceMagnify" class="ctrl-select" aria-label="1x source magnification">
+            <option value="bilinear" selected>Bilinear</option>
+            <option value="nearest">Nearest</option>
+          </select>
+        </label>
+        <label class="ctrl-check">
+          <input id="haloToggle" type="checkbox" />
+          Halo (24 px)
+        </label>
+      </div>
+
+      <div class="drawer-byo">
+        <label class="btn file-btn">
+          Load local .bsr<input id="modelFileInput" type="file" accept=".bsr,application/octet-stream" />
+        </label>
+        <input id="modelUrlInput" class="ctrl-input" type="url" placeholder="https://.../model.bsr" aria-label="Model .bsr URL" />
+        <button id="modelUrlBtn" class="btn" type="button">Load URL</button>
+      </div>
     </div>
   </div>
 
-  <div class="controls demo-byo">
-    <div class="tab-row">
-      <label class="btn-ghost file-btn">Load local .bsr<input id="modelFileInput" type="file" accept=".bsr,application/octet-stream"></label>
-      <label class="ctrl-label" for="modelUrlInput">or URL</label>
-      <input id="modelUrlInput" class="ctrl-input" type="url" placeholder="https://example.com/model.bsr (CORS-enabled)" aria-label="Model .bsr URL">
-      <button id="modelUrlBtn" class="btn-ghost" type="button">Load .bsr URL</button>
-      <span class="ctrl-note">local files stay in memory &middot; zero upload</span>
-    </div>
-  </div>
-
-  <div class="controls demo-actions">
-    <div class="tab-row">
-      <button id="runBtn" class="btn-run" type="button">Run 2&times; upscale</button>
-      <button id="cancelBtn" class="btn-ghost" type="button" disabled>Cancel</button>
-      <button id="peekBtn" class="btn-ghost" type="button" title="Hold to peek at the full 1x source (Space)">Hold 1&times;</button>
-      <button id="pasteBtn" class="btn-ghost" type="button" title="Read an image from the clipboard (Ctrl+V)">Paste</button>
-      <span class="paste-hint" aria-hidden="true">Ctrl+V</span>
-      <label class="btn-ghost file-btn">Upload image<input id="fileInput" type="file" accept="image/*"></label>
-      <button id="downloadBtn" class="btn-ghost" type="button" disabled>Download PNG</button>
-    </div>
-    <div class="demo-status" id="demoStatus" role="status" aria-live="polite">Lazy: 0 B of WASM / .bsr fetched until Run.</div>
+  <div class="demo-status" id="demoStatus" role="status" aria-live="polite">
+    Ready &middot; drop or paste an image, or press Run 2&times;.
   </div>
 
   <div class="size-guard" id="sizeGuard" hidden>
     <p class="size-guard-text" id="sizeGuardText"></p>
     <div class="tab-row">
-      <button id="resizeBtn" class="btn-ghost" type="button">Resize to 512 px edge (fast)</button>
-      <button id="fullSizeBtn" class="btn-ghost" type="button">Run full size (tiled)</button>
+      <button id="resizeBtn" class="btn" type="button">Resize to 512 px edge (fast)</button>
+      <button id="fullSizeBtn" class="btn" type="button">Run full size (tiled)</button>
     </div>
   </div>
 
@@ -88,7 +102,6 @@
       <div class="split-line" id="splitLine" style="left:50%"><div class="split-grip" aria-hidden="true">&lsaquo; &rsaquo;</div></div>
       <span class="stage-label l">1&times; SOURCE</span>
       <span class="stage-label r">2&times; BLOODSR</span>
-      <div class="stage-hint" id="stageHint">Drop / paste / upload an image or .bsr &middot; or click Run 2&times; upscale on the 224&times;296 test sheet</div>
     </div>
 
     <div class="demo-meta">
@@ -97,7 +110,7 @@
           <span class="loupe-title" id="loupeTitle">4&times; LOUPE &middot; 0, 0</span>
           <span class="loupe-tools">
             <span class="loupe-pinned" id="loupePinBadge" hidden>Pinned</span>
-            <button class="btn-ghost loupe-pin-btn" id="pinLoupeBtn" type="button" aria-pressed="false" title="Pin or unpin the 4x loupe patch (P)">Pin</button>
+            <button class="btn sm loupe-pin-btn" id="pinLoupeBtn" type="button" aria-pressed="false" title="Pin or unpin the 4x loupe patch (P)">Pin</button>
           </span>
         </div>
         <div class="loupe-sub">left 1&times; source &middot; right 2&times; BLOODSR &middot; P to pin</div>
@@ -105,28 +118,15 @@
       </div>
 
       <div class="kv-list">
-        <div class="kv"><span>Source</span><span id="sourceInfo">synthetic test sheet &middot; 224&times;296</span></div>
-        <div class="kv"><span>Output</span><span id="outputInfo">448&times;592 (2&times;)</span></div>
+        <div class="kv"><span>Size</span><span id="sizeInfo">224&times;296 &rarr; 448&times;592</span></div>
         <div class="kv"><span>Model</span><span id="modelInfo">CourSPAN-2x-32ch-4b-2tap-S2</span></div>
-        <div class="kv"><span>License</span><span id="licenseInfo">MIT</span></div>
-        <div class="kv"><span>Attribution</span><span id="attributionInfo">Cour Custom Trained</span></div>
-        <div class="kv"><span>Source URL</span><span id="sourceUrlInfo">https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b</span></div>
-        <div class="kv"><span>Tile alignment</span><span>4 px</span></div>
-        <div class="kv"><span>Precision</span><span id="precisionInfo">not run</span></div>
+        <div class="kv"><span>License</span><span id="licenseInfo">MIT &middot; Cour Custom Trained</span></div>
+        <div class="kv"><span>Backend</span><span id="precisionInfo">not run</span></div>
       </div>
     </div>
   </div>
 
-  <p class="footnote">
-    Inference runs locally in your browser; the selected model and WASM core are fetched only on
-    first Run. The default model is the MIT CourSPAN 2&times; S2 <code>.bsr</code> (275.22 KiB,
-    also available at <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>);
-    a synthetic MIT fixture is available as a pipeline smoke test. Drop or pick any local
-    <code>.bsr</code> file (or enter a CORS-enabled URL) to run your own converted model &mdash;
-    its Zone 2 <code>license</code>, <code>creator_attribution</code>, and <code>source_url</code>
-    are read and shown here. No images or third-party model weights are bundled or uploaded;
-    see <code>docs/BENCHMARK_REPORT.md</code> for verification notes.
-  </p>
+  <p class="footnote">100% local in-browser inference &middot; zero uploads &middot; bring any .bsr v1 model.</p>
 </section>
 
 <script>

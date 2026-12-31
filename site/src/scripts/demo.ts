@@ -92,18 +92,17 @@ const pasteBtn = requireEl<HTMLButtonElement>("pasteBtn");
 const fileInput = requireEl<HTMLInputElement>("fileInput");
 const downloadBtn = requireEl<HTMLButtonElement>("downloadBtn");
 const demoStatus = requireEl<HTMLDivElement>("demoStatus");
-const stageHint = requireEl<HTMLDivElement>("stageHint");
 const stageProgress = requireEl<HTMLDivElement>("stageProgress");
 const stageProgressBar = requireEl<HTMLDivElement>("stageProgressBar");
 const stageDrop = requireEl<HTMLDivElement>("stageDrop");
 const stageToast = requireEl<HTMLDivElement>("stageToast");
-const sourceInfo = requireEl<HTMLSpanElement>("sourceInfo");
-const outputInfo = requireEl<HTMLSpanElement>("outputInfo");
+const sizeInfo = requireEl<HTMLSpanElement>("sizeInfo");
 const modelInfo = requireEl<HTMLSpanElement>("modelInfo");
 const licenseInfo = requireEl<HTMLSpanElement>("licenseInfo");
-const attributionInfo = requireEl<HTMLSpanElement>("attributionInfo");
-const sourceUrlInfo = requireEl<HTMLSpanElement>("sourceUrlInfo");
 const precisionInfo = requireEl<HTMLSpanElement>("precisionInfo");
+const optionsToggle = requireEl<HTMLButtonElement>("optionsToggle");
+const optionsDrawer = requireEl<HTMLDivElement>("demoOptionsDrawer");
+const optionsLabel = requireEl<HTMLSpanElement>("optionsLabel");
 const loupeTitle = requireEl<HTMLSpanElement>("loupeTitle");
 const loupePinBadge = requireEl<HTMLSpanElement>("loupePinBadge");
 const pinLoupeBtn = requireEl<HTMLButtonElement>("pinLoupeBtn");
@@ -124,7 +123,6 @@ if (ctx && loupe) {
   sourceCanvas.height = TEST_H;
 
   let outputCanvas: HTMLCanvasElement | null = null;
-  let sourceName = "synthetic test sheet";
   let sourceIsSynthetic = true;
   let fallbackObjectUrl: string | null = null;
 
@@ -187,22 +185,47 @@ if (ctx && loupe) {
     return `${license} \u00b7 ${creator}`;
   }
 
+  function renderLicenseInfo(info: any, spec: DemoModelSpec): void {
+    const license = info?.license || spec.license || "unknown license";
+    const creator =
+      info?.creator_attribution || info?.creator || spec.creator || "unknown creator";
+    const sourceUrl = (info?.source_url || spec.sourceUrl || "").trim();
+    let linkUrl = "";
+    if (sourceUrl) {
+      try {
+        const parsed = new URL(sourceUrl);
+        const isHttp = parsed.protocol === "https:" || parsed.protocol === "http:";
+        if (isHttp && parsed.hostname !== "example.invalid") linkUrl = parsed.href;
+      } catch {
+        /* not a valid URL */
+      }
+    }
+    licenseInfo.textContent = "";
+    licenseInfo.append(document.createTextNode(`${license} \u00b7 `));
+    if (linkUrl) {
+      const link = document.createElement("a");
+      link.href = linkUrl;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = creator;
+      link.title = sourceUrl;
+      licenseInfo.append(link);
+      licenseInfo.title = `${license} \u00b7 ${creator} \u2014 ${sourceUrl}`;
+    } else {
+      licenseInfo.append(document.createTextNode(creator));
+      licenseInfo.title = sourceUrl
+        ? `${license} \u00b7 ${creator} \u2014 ${sourceUrl}`
+        : `${license} \u00b7 ${creator}`;
+    }
+  }
+
   function refreshModelLabels(): void {
     const key = selectedModelKey();
     const spec = selectedModelSpec();
     const meta = metadataByModel.get(key);
-    if (meta) {
-      const arch = meta.arch ? ` \u00b7 ${meta.arch}` : "";
-      modelInfo.textContent = `${meta.model_name || spec.label}${arch}`;
-      licenseInfo.textContent = meta.license || "\u2014";
-      attributionInfo.textContent = meta.creator_attribution || "\u2014";
-      sourceUrlInfo.textContent = meta.source_url || spec.sourceUrl || "\u2014";
-    } else {
-      modelInfo.textContent = spec.label;
-      licenseInfo.textContent = spec.license || "\u2014";
-      attributionInfo.textContent = spec.creator || "\u2014";
-      sourceUrlInfo.textContent = spec.sourceUrl || "\u2014";
-    }
+    const arch = meta?.arch ? ` \u00b7 ${meta.arch}` : "";
+    modelInfo.textContent = `${meta?.model_name || spec.label}${arch}`;
+    renderLicenseInfo(meta || spec, spec);
   }
 
   function precisionLabel(res: any): string {
@@ -390,8 +413,7 @@ if (ctx && loupe) {
     stage.style.aspectRatio = `${w} / ${h}`;
     cmp.width = outW;
     cmp.height = outH;
-    sourceInfo.textContent = `${sourceName} \u00b7 ${w}\u00d7${h}`;
-    outputInfo.textContent = `${outW}\u00d7${outH} (2\u00d7)`;
+    sizeInfo.textContent = `${w}\u00d7${h} \u2192 ${outW}\u00d7${outH}`;
   }
 
   function overlayTile(): number {
@@ -550,7 +572,6 @@ if (ctx && loupe) {
     image: CanvasImageSource,
     width: number,
     height: number,
-    name: string,
     synthetic: boolean,
   ): void {
     sourceCanvas.width = width;
@@ -562,11 +583,9 @@ if (ctx && loupe) {
       sctx.clearRect(0, 0, width, height);
       sctx.drawImage(image, 0, 0, width, height);
     }
-    sourceName = name;
     sourceIsSynthetic = synthetic;
     outputCanvas = null;
     downloadBtn.disabled = true;
-    stageHint.hidden = false;
     precisionInfo.textContent = "not run";
     resetProgress();
     updateAspectAndInfo();
@@ -645,7 +664,7 @@ if (ctx && loupe) {
     const longEdge = Math.max(width, height);
     if (longEdge > MAX_FAST_EDGE) {
       pendingLarge = { width, height, name };
-      applySource(image, width, height, name, false);
+      applySource(image, width, height, false);
       showSizeGuard(width, height, name);
       setStatus(
         `Paused \u00b7 ${name} is ${width}\u00d7${height} (> 512 px edge) \u2014 choose resize or full size.`,
@@ -654,7 +673,7 @@ if (ctx && loupe) {
     }
     pendingLarge = null;
     sizeGuard.hidden = true;
-    applySource(image, width, height, name, false);
+    applySource(image, width, height, false);
     void runInference();
   }
 
@@ -849,7 +868,6 @@ if (ctx && loupe) {
     clientModelKey = "";
     outputCanvas = null;
     downloadBtn.disabled = true;
-    stageHint.hidden = false;
     precisionInfo.textContent = "not run";
     refreshModelLabels();
     refreshSizeGuard();
@@ -913,10 +931,27 @@ if (ctx && loupe) {
     return Math.max(w, h) > MAX_FAST_EDGE ? 512 : 0;
   }
 
+  function setOptionsOpen(open: boolean): void {
+    optionsDrawer.hidden = !open;
+    optionsToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    optionsToggle.classList.toggle("active", open);
+    optionsLabel.textContent = open ? "Options \u25b4" : "Options \u25be";
+  }
+
+  function syncOptionsIndicator(): void {
+    const overridden =
+      demoBackend.value !== "auto" ||
+      demoTile.value !== "auto" ||
+      sourceMagnifySelect.value !== "bilinear" ||
+      haloToggle.checked;
+    optionsToggle.classList.toggle("has-override", overridden);
+  }
+
   function setRunningUi(): void {
     runBtn.disabled = running;
+    runBtn.textContent = running ? "Running\u2026" : "Run 2\u00d7";
+    cancelBtn.hidden = !running;
     cancelBtn.disabled = !running;
-    runBtn.textContent = running ? "Running\u2026" : "Run 2\u00d7 upscale";
   }
 
   function cancelActiveRun(updateStatus: boolean): void {
@@ -946,6 +981,7 @@ if (ctx && loupe) {
     if (cfg.backend !== "cpu" && !(await hasWebGpuAdapter())) {
       setStatus(NO_WEBGPU_MESSAGE);
       precisionInfo.textContent = "not run";
+      setOptionsOpen(true);
       return;
     }
 
@@ -1028,7 +1064,6 @@ if (ctx && loupe) {
       );
       outputCanvas = out;
       downloadBtn.disabled = false;
-      stageHint.hidden = true;
       renderAll();
       succeeded = true;
 
@@ -1191,26 +1226,35 @@ if (ctx && loupe) {
   peekBtn.addEventListener("pointerleave", () => setPeek(false));
   peekBtn.addEventListener("pointercancel", () => setPeek(false));
 
-  haloToggle.addEventListener("change", () => renderAll());
-  sourceMagnifySelect.addEventListener("change", () => renderAll());
+  haloToggle.addEventListener("change", () => {
+    syncOptionsIndicator();
+    renderAll();
+  });
+  sourceMagnifySelect.addEventListener("change", () => {
+    syncOptionsIndicator();
+    renderAll();
+  });
   demoTile.addEventListener("change", () => {
+    syncOptionsIndicator();
     renderAll();
     refreshSizeGuard();
   });
+
+  optionsToggle.addEventListener("click", () => setOptionsOpen(optionsDrawer.hidden));
 
   demoModel.addEventListener("change", () => {
     if (running) cancelActiveRun(false);
     outputCanvas = null;
     downloadBtn.disabled = true;
-    stageHint.hidden = false;
     precisionInfo.textContent = "not run";
     refreshModelLabels();
     refreshSizeGuard();
     renderAll();
-    setStatus(`Model: ${selectedModelSpec().label} \u00b7 click Run 2\u00d7 upscale (lazy-loaded).`);
+    setStatus(`Model: ${selectedModelSpec().label} \u00b7 press Run 2\u00d7 (lazy-loaded).`);
   });
 
   demoBackend.addEventListener("change", () => {
+    syncOptionsIndicator();
     refreshSizeGuard();
     setStatus(`Backend preference: ${backendConfig().label} (applied on Run).`);
   });
@@ -1341,7 +1385,7 @@ if (ctx && loupe) {
 
   resizeBtn.addEventListener("click", () => {
     if (!pendingLarge) return;
-    const { width, height, name } = pendingLarge;
+    const { width, height } = pendingLarge;
     const dims = fitLongEdge(width, height, MAX_FAST_EDGE);
     const tmp = document.createElement("canvas");
     tmp.width = dims.w;
@@ -1353,7 +1397,7 @@ if (ctx && loupe) {
     tctx.drawImage(sourceCanvas, 0, 0, dims.w, dims.h);
     pendingLarge = null;
     sizeGuard.hidden = true;
-    applySource(tmp, dims.w, dims.h, `${name} (resized to ${MAX_FAST_EDGE} px edge)`, false);
+    applySource(tmp, dims.w, dims.h, false);
     void runInference();
   });
 
@@ -1370,14 +1414,15 @@ if (ctx && loupe) {
   // Initial state: synthetic sheet only — no network / WASM / model fetch.
   // -------------------------------------------------------------------------
   buildSyntheticSheet();
-  sourceName = "synthetic test sheet";
   sourceIsSynthetic = true;
   updateAspectAndInfo();
   centerLoupe();
   updateLoupeHeader();
   refreshModelLabels();
   precisionInfo.textContent = "not run";
-  setStatus("Lazy: 0 B of WASM / .bsr fetched until Run.");
+  setOptionsOpen(false);
+  syncOptionsIndicator();
+  setStatus("Ready \u00b7 drop or paste an image, or press Run 2\u00d7.");
   renderAll();
 
   if (document.fonts && typeof document.fonts.ready?.then === "function") {

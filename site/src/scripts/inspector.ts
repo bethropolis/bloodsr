@@ -84,6 +84,28 @@ struct Zone1 {
 // WebGPU f32: widen only F16_WEIGHTS in one pass; F32_PARAMS stay native f32
 // Vulkan:     single slab upload / mmap import; offsets relative to weight_slab_offset`;
 
+const SDKS = {
+  c: {
+    label: "sdk/c_abi/bloodsr.h → libbloodsr.so",
+    code: `// Native C ABI
+BsrConfig cfg = BSR_CONFIG_INIT;
+BsrEngine *engine = bsr_engine_create(&cfg, &status);
+BsrModel *model = NULL;
+bsr_model_load_file(engine, model_path, &model);
+bsr_upscale_rgba8(engine, model, rgba_in, w, h, rgba_out, cap, &out_w, &out_h);`,
+  },
+  web: {
+    label: "Web SDK (@bloodsr/web)",
+    code: `// Web SDK (@bloodsr/web)
+import { Bloodsr } from "@bloodsr/web";
+const client = await Bloodsr.create({ workerUrl, wasmUrl });
+await client.loadModel(bytes);
+const res = await client.upscaleRGBA(rgba, w, h);`,
+  },
+} as const;
+
+type SdkKey = keyof typeof SDKS;
+
 const KEYWORDS = new Set(["struct", "const", "return", "await", "import", "typedef"]);
 const PRIMITIVES = new Set([
   "uint8_t",
@@ -176,7 +198,15 @@ const copyZone1 = document.getElementById("copyZone1") as HTMLButtonElement | nu
 const copyZone2 = document.getElementById("copyZone2") as HTMLButtonElement | null;
 const zone2Raw = zone2Code?.textContent ?? "";
 
+const sdkButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>("[data-sdk]"),
+);
+const sdkCode = document.getElementById("sdkCode");
+const sdkLabel = document.getElementById("sdkLabel");
+const copySdk = document.getElementById("copySdk") as HTMLButtonElement | null;
+
 let currentStruct: StructKey = "header";
+let currentSdk: SdkKey = "c";
 
 function setStruct(key: StructKey): void {
   currentStruct = key;
@@ -193,6 +223,15 @@ function setZone(zone: string): void {
   }
   for (const p of zonePanels) {
     p.hidden = p.dataset.zonePanel !== zone;
+  }
+}
+
+function setSdk(key: SdkKey): void {
+  currentSdk = key;
+  if (sdkLabel) sdkLabel.textContent = SDKS[key].label;
+  if (sdkCode) sdkCode.innerHTML = highlightCode(SDKS[key].code);
+  for (const b of sdkButtons) {
+    b.setAttribute("aria-selected", b.dataset.sdk === key ? "true" : "false");
   }
 }
 
@@ -217,6 +256,10 @@ for (const btn of zoneButtons) {
   btn.addEventListener("click", () => setZone(btn.dataset.zone ?? "0"));
 }
 
+for (const btn of sdkButtons) {
+  btn.addEventListener("click", () => setSdk(btn.dataset.sdk as SdkKey));
+}
+
 copyStruct?.addEventListener("click", () => {
   void copyWithFeedback(STRUCTS[currentStruct].code, copyStruct);
 });
@@ -230,9 +273,13 @@ copyZone1?.addEventListener("click", () => {
 copyZone2?.addEventListener("click", () => {
   void copyWithFeedback(zone2Raw, copyZone2);
 });
+copySdk?.addEventListener("click", () => {
+  void copyWithFeedback(SDKS[currentSdk].code, copySdk);
+});
 
 setStruct("header");
 setZone("0");
+setSdk("c");
 
 // Arena estimator (direct/O8 alias-group estimate matching bsr_plan.plan_dispatch)
 function updateCalc(): void {
@@ -264,13 +311,13 @@ function updateCalc(): void {
   const fullMib = (w * h * bytesPerPx) / (1024 * 1024);
   const overBindingLimit = fullMib > 128;
   calcOut.textContent = overBindingLimit
-    ? `~${mib.toFixed(1)} MiB (${effW}x${effH} work tile) \u00b7 full-frame ${fullMib.toFixed(1)} MiB > 128 MiB WebGPU limit: tiling required`
-    : `~${mib.toFixed(1)} MiB (${effW}x${effH} work tile)`;
+    ? `Arena: ~${mib.toFixed(1)} MiB (${effW}\u00d7${effH} work tile) \u00b7 full-frame ${fullMib.toFixed(1)} MiB > 128 MiB WebGPU limit: tiling required`
+    : `Arena: ~${mib.toFixed(1)} MiB (${effW}\u00d7${effH} work tile)`;
   calcOut.style.color = overBindingLimit ? "var(--accent)" : "";
   const gx = tile === 0 ? 1 : Math.ceil(w / tile);
   const gy = tile === 0 ? 1 : Math.ceil(h / tile);
   calcGrid.textContent =
-    tile === 0 ? "1x1 (no overlap)" : `${gx}x${gy} (${gx * gy} tiles)`;
+    tile === 0 ? "Grid: 1\u00d71" : `Grid: ${gx}\u00d7${gy} (${gx * gy} tiles)`;
 }
 
 const calcIds = ["calcModel", "calcW", "calcH", "calcTile"];

@@ -60,10 +60,10 @@ export const courspanModel = {
 } as const;
 
 export const heroStats = [
-  { label: "Android .so", value: sizes.androidLib.label },
+  { label: "Android .so", value: formatKib(sizes.androidLib.bytes) },
   { label: "Web SDK (gzip)", value: formatKib(webSdk.totalGzipBytes) },
-  { label: "CourSPAN 2× .bsr", value: courspanModel.sizeLabel },
-  { label: "Synthetic fixture", value: syntheticModel.sizeLabel },
+  { label: "CourSPAN 2× .bsr", value: formatKib(courspanModel.bytes) },
+  { label: "Synthetic fixture", value: formatKib(syntheticModel.bytes) },
 ] as const;
 
 export interface CourspanRow {
@@ -79,7 +79,7 @@ export interface CourspanRow {
 
 export const courspanRows: CourspanRow[] = [
   {
-    variant: "S2 — perceptual / sharp (recommended)",
+    variant: "CourSPAN S2 · sharp (default)",
     steps: "4,000",
     bsrSize: sizes.courspanS2Bsr.label,
     warmMedian: "237.27 ms",
@@ -89,7 +89,7 @@ export const courspanRows: CourspanRow[] = [
     highlight: true,
   },
   {
-    variant: "S1 — clean PSNR",
+    variant: "CourSPAN S1 · clean PSNR",
     steps: "20,000",
     bsrSize: sizes.courspanS1Bsr.label,
     warmMedian: "224.73 ms",
@@ -100,41 +100,15 @@ export const courspanRows: CourspanRow[] = [
 ];
 
 export interface VerificationRow {
-  target: string;
+  label: string;
   result: string;
-  notes: string;
-  highlight?: boolean;
-  dim?: boolean;
 }
 
 export const verificationRows: VerificationRow[] = [
-  {
-    target: "CourSPAN S1/S2 CPU oracle vs Vulkan",
-    result: "1 LSB max",
-    notes: "0 NaNs, expected 2× dimensions",
-    highlight: true,
-  },
-  {
-    target: "Zone 2 driver_canary",
-    result: "pass",
-    notes: "auto-run on load; Vulkan → CPU fallback",
-  },
-  {
-    target: "C ABI CPU / Vulkan / AUTO",
-    result: "pass",
-    notes: "smoke test on synthetic fixture",
-  },
-  {
-    target: "WebGPU f16 / f32 / CPU-WASM",
-    result: "pass",
-    notes: "headless Bun smoke tests",
-  },
-  {
-    target: "Tiled vs full-frame",
-    result: "0 diff px",
-    notes: "bit-exact on odd dimensions",
-    dim: true,
-  },
+  { label: "CPU vs Vulkan", result: "≤ 1 LSB" },
+  { label: "Driver canary", result: "pass" },
+  { label: "Tiled vs full", result: "0 diff px" },
+  { label: "WebGPU f16/f32/WASM", result: "pass" },
 ];
 
 export interface SizeRow {
@@ -182,26 +156,5 @@ export const sizeRows: SizeRow[] = [
     artifact: "bloodsr-synthetic-2x.bsr (MIT fixture)",
     raw: syntheticModel.sizeLabel,
     status: "MIT · pipeline smoke test",
-  },
-];
-
-export interface HardwareRow {
-  path: string;
-  scope: string;
-  use: string;
-  pending?: boolean;
-}
-
-export const hardwareRows: HardwareRow[] = [
-  {
-    path: "Host desktop Linux · Vulkan",
-    scope: "host reference benchmark",
-    use: "desktop reference only",
-  },
-  {
-    path: "Physical Android ARM64 · Adreno / Mali",
-    scope: "pending — no physical device attached",
-    use: "—",
-    pending: true,
   },
 ];

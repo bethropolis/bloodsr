@@ -1,49 +1,48 @@
 ---
-import { courspanModel, syntheticModel } from "../data/metrics";
 ---
 
 <section id="sdk">
   <div class="sec-head">
-    <h2>04 / Architecture &amp; Targets</h2>
+    <h2>04 / Architecture &amp; SDK</h2>
     <span class="sec-note">Standalone core &middot; pluggable backends</span>
   </div>
 
   <div class="arch-grid">
     <div class="arch-col">
-      <h3>Pure Core (caps: [])</h3>
-      <p>bsr_format, bsr_plan, and bsr_cpu. Zero I/O, zero network, shared verbatim across native and wasm32-unknown-unknown.</p>
+      <h3>Pure Core</h3>
+      <p>Zero-I/O format, planner, and CPU oracle shared verbatim across native and WebAssembly.</p>
     </div>
     <div class="arch-col">
       <h3>Native Vulkan</h3>
-      <p>Dynamic libvulkan.so shim using BDA, 64 B push constants, FP16 storage, FP32 accumulation, sync2 barriers, and VkPipelineCache.</p>
+      <p>Dynamic shim with BDA, 64 B push constants, FP16 storage, FP32 accumulation, and pipeline cache.</p>
     </div>
     <div class="arch-col">
       <h3>WebGPU + WASM</h3>
-      <p>Five native WGSL shaders with storage bindings and override constants. Automatic f32 fallback when shader-f16 is missing.</p>
+      <p>Five native WGSL shaders with automatic f32 fallback when <code>shader-f16</code> is absent.</p>
     </div>
     <div class="arch-col">
-      <h3>Models &amp; Format</h3>
-      <p>The default demo model is <strong>{courspanModel.label}</strong> ({courspanModel.sizeLabel}); the synthetic fixture is {syntheticModel.sizeLabel} ({syntheticModel.name}). Convert your own checkpoints with <code>bsr_convert</code> and drop the <code>.bsr</code> here. Zone 2 carries <code>license</code>, <code>creator_attribution</code>, and <code>source_url</code>.</p>
+      <h3>Bring Any Model</h3>
+      <p>Convert checkpoints with <code>bsr_convert</code>; Zone 2 embeds license, attribution, and driver canary.</p>
     </div>
   </div>
 
-  <pre class="arch-snippet"><code>// Native C ABI (sdk/c_abi/bloodsr.h -> libbloodsr.so)
-BsrConfig cfg = BSR_CONFIG_INIT;
-BsrEngine *engine = bsr_engine_create(&amp;cfg, &amp;status);
-BsrModel *model = NULL;
-bsr_model_load_file(engine, model_path, &amp;model);
-bsr_upscale_rgba8(engine, model, rgba_in, w, h, rgba_out, cap, &amp;out_w, &amp;out_h);
+  <div class="tab-row" role="tablist" aria-label="SDK examples">
+    <button class="tab" type="button" role="tab" data-sdk="c" aria-selected="true">C ABI</button>
+    <button class="tab" type="button" role="tab" data-sdk="web" aria-selected="false">Web SDK</button>
+  </div>
+  <div class="code-box">
+    <div class="code-top">
+      <span id="sdkLabel">sdk/c_abi/bloodsr.h &rarr; libbloodsr.so</span>
+      <button class="btn sm" type="button" id="copySdk">Copy</button>
+    </div>
+    <pre id="sdkCode"></pre>
+  </div>
 
-// Web SDK (@bloodsr/web)
-const client = await Bloodsr.create();
-await client.loadModel(bytes);
-const res = await client.upscaleRGBA(rgba, w, h);</code></pre>
-
-  <p class="footnote">
-    CourSPAN 2× weights and model card:
-    <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>
-    (MIT). Converter: <code>app/bsr_convert</code>; format:
-    <code>docs/BSR_FORMAT_SPEC.md</code>; embedding guide:
-    <code>docs/CONSUMER_INTEGRATION.md</code>.
-  </p>
+  <div class="link-row">
+    <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">CourSPAN 2&times; Weights (HF) &#8599;</a>
+    <span aria-hidden="true">&middot;</span>
+    <a href="#format">Format Spec</a>
+    <span aria-hidden="true">&middot;</span>
+    <a href="https://github.com/bethropolis/bloodsr/blob/main/docs/CONSUMER_INTEGRATION.md" target="_blank" rel="noreferrer">Integration Guide</a>
+  </div>
 </section>
