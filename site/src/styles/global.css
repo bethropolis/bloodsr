@@ -470,6 +470,37 @@ h2 {
 }
 .btn.has-override .options-dot { display: inline-block; }
 
+.demo-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+}
+
+.demo-notice-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.demo-notice-copy strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.demo-notice .btn { flex: 0 0 auto; }
+
 .demo-status {
   font-family: var(--font-mono);
   font-size: 11px;

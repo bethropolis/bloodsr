@@ -26,7 +26,7 @@ const SYNTHETIC_MODEL = "bloodsr-synthetic-2x.bsr";
 const CUSTOM_MODEL_KEY = "__custom__";
 const LOUPE_MAX_PATCH = 30;
 const NO_WEBGPU_MESSAGE =
-  "No WebGPU adapter \u2014 select CPU-WASM manually for slow scalar fallback";
+  "WebGPU unavailable \u2014 use the CPU-WASM fallback below for slow local inference";
 
 interface DemoModelSpec {
   file: string;
@@ -92,6 +92,8 @@ const pasteBtn = requireEl<HTMLButtonElement>("pasteBtn");
 const fileInput = requireEl<HTMLInputElement>("fileInput");
 const downloadBtn = requireEl<HTMLButtonElement>("downloadBtn");
 const demoStatus = requireEl<HTMLDivElement>("demoStatus");
+const demoNotice = requireEl<HTMLDivElement>("demoNotice");
+const useCpuBtn = requireEl<HTMLButtonElement>("useCpuBtn");
 const stageProgress = requireEl<HTMLDivElement>("stageProgress");
 const stageProgressBar = requireEl<HTMLDivElement>("stageProgressBar");
 const stageDrop = requireEl<HTMLDivElement>("stageDrop");
@@ -150,6 +152,8 @@ if (ctx && loupe) {
   let activeAbort: AbortController | null = null;
   let lastTileDone = 0;
   let lastTileTotal = 0;
+  let webGpuAvailable: boolean | null = null;
+  let webGpuProbe: Promise<boolean> | null = null;
 
   function errorText(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
@@ -633,10 +637,10 @@ if (ctx && loupe) {
   function showSizeGuard(width: number, height: number, name: string): void {
     const resized = fitLongEdge(width, height, MAX_FAST_EDGE);
     const tiled = demoTile.value === "256" ? 256 : 512;
-    const hasGpu = typeof navigator !== "undefined" && !!(navigator as any).gpu;
+    const hasGpu = webGpuAvailable ?? (typeof navigator !== "undefined" && !!(navigator as any).gpu);
     const gpuNote = hasGpu
       ? "WebGPU is available; CPU-WASM is the slow scalar fallback."
-      : "No WebGPU adapter \u2014 select CPU-WASM manually for slow scalar fallback.";
+      : "No WebGPU adapter \u2014 CPU-WASM is the slow local fallback.";
     sizeGuardText.textContent =
       `${name} is ${width}\u00d7${height} (long edge ${Math.max(width, height)} px > 512). ` +
       `Resize: ${estimateLine(resized.w, resized.h, 0)}. ` +
@@ -914,14 +918,37 @@ if (ctx && loupe) {
     }
   }
 
-  async function hasWebGpuAdapter(): Promise<boolean> {
-    if (typeof navigator === "undefined" || !(navigator as any).gpu) return false;
-    try {
-      const adapter = await (navigator as any).gpu.requestAdapter();
-      return !!adapter;
-    } catch {
-      return false;
+  function hasWebGpuAdapter(): Promise<boolean> {
+    if (!webGpuProbe) {
+      webGpuProbe = (async () => {
+        if (typeof navigator === "undefined" || !(navigator as any).gpu) {
+          webGpuAvailable = false;
+          return false;
+        }
+        try {
+          const adapter = await (navigator as any).gpu.requestAdapter();
+          webGpuAvailable = !!adapter;
+          return webGpuAvailable;
+        } catch {
+          webGpuAvailable = false;
+          return false;
+        }
+      })();
     }
+    return webGpuProbe;
+  }
+
+  function setNoWebGpuNotice(visible: boolean): void {
+    demoNotice.hidden = !visible;
+  }
+
+  async function refreshGpuNotice(): Promise<void> {
+    if (demoBackend.value === "cpu") {
+      setNoWebGpuNotice(false);
+      return;
+    }
+    const ok = await hasWebGpuAdapter();
+    setNoWebGpuNotice(!ok);
   }
 
   function resolveTilePx(w: number, h: number, forceTiled: boolean): number {
@@ -977,11 +1004,13 @@ if (ctx && loupe) {
     const cfg = backendConfig();
 
     // Fail fast when Auto/WebGPU has no adapter: never silently start the multi-minute
-    // scalar CPU oracle. CPU-WASM remains explicitly selectable in the dropdown.
+    // scalar CPU oracle. CPU-WASM remains explicitly selectable via the notice/button
+    // and the Backend dropdown.
     if (cfg.backend !== "cpu" && !(await hasWebGpuAdapter())) {
       setStatus(NO_WEBGPU_MESSAGE);
       precisionInfo.textContent = "not run";
-      setOptionsOpen(true);
+      setNoWebGpuNotice(true);
+      useCpuBtn.focus();
       return;
     }
 
@@ -1257,6 +1286,16 @@ if (ctx && loupe) {
     syncOptionsIndicator();
     refreshSizeGuard();
     setStatus(`Backend preference: ${backendConfig().label} (applied on Run).`);
+    void refreshGpuNotice();
+  });
+
+  useCpuBtn.addEventListener("click", () => {
+    demoBackend.value = "cpu";
+    syncOptionsIndicator();
+    refreshSizeGuard();
+    setNoWebGpuNotice(false);
+    setStatus("CPU-WASM selected \u00b7 press Run 2\u00d7 for slow local fallback.");
+    runBtn.focus();
   });
 
   runBtn.addEventListener("click", () => {
@@ -1424,6 +1463,7 @@ if (ctx && loupe) {
   syncOptionsIndicator();
   setStatus("Ready \u00b7 drop or paste an image, or press Run 2\u00d7.");
   renderAll();
+  void refreshGpuNotice();
 
   if (document.fonts && typeof document.fonts.ready?.then === "function") {
     document.fonts.ready.then(() => {

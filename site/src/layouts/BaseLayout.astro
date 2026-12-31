@@ -25,7 +25,6 @@ const canonicalURL = new URL(base, site).href;
 const coverURL = new URL(`${base}branding/cover.jpeg`, site).href;
 const sitemapURL = new URL(`${base}sitemap.xml`, site).href;
 const themeColorDark = "#131111";
-const themeColorLight = "#fdfcfc";
 const jsonLd = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
@@ -58,8 +57,7 @@ const jsonLd = {
     <meta name="keywords" content="BloodSR, 2x super-resolution, image upscaling, Vulkan, WebGPU, WebAssembly, WASM, Blood, .bsr, anime upscaling" />
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="color-scheme" content="dark light" />
-    <meta name="theme-color" content={themeColorDark} media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content={themeColorLight} media="(prefers-color-scheme: light)" />
+    <meta id="themeColor" name="theme-color" content={themeColorDark} />
     <meta name="generator" content={Astro.generator} />
     <link rel="canonical" href={canonicalURL} />
     <link rel="sitemap" type="application/xml" href={sitemapURL} />
@@ -81,6 +79,9 @@ const jsonLd = {
     <meta name="twitter:image" content={coverURL} />
     <meta name="twitter:image:alt" content="BloodSR Lab cover — 2x anime super-resolution comparison with the branded BloodSR logo." />
     <link rel="icon" type="image/svg+xml" href={`${base}branding/bloodsr-mark.svg`} />
+    <link rel="apple-touch-icon" sizes="180x180" href={`${base}apple-touch-icon.png`} />
+    <meta name="application-name" content="BloodSR" />
+    <meta name="apple-mobile-web-app-title" content="BloodSR" />
     <script is:inline type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
     <script is:inline>
       (() => {
@@ -94,6 +95,8 @@ const jsonLd = {
           theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
         }
         root.dataset.theme = theme;
+        const themeColor = document.getElementById("themeColor");
+        if (themeColor) themeColor.setAttribute("content", theme === "light" ? "#fdfcfc" : "#131111");
       })();
     </script>
   </head>
@@ -154,6 +157,10 @@ const jsonLd = {
       const syncThemeLabel = () => {
         if (themeBtn) {
           themeBtn.textContent = root.getAttribute("data-theme") === "dark" ? "Light" : "Dark";
+        }
+        const themeColor = document.getElementById("themeColor");
+        if (themeColor) {
+          themeColor.setAttribute("content", root.getAttribute("data-theme") === "light" ? "#fdfcfc" : "#131111");
         }
       };
       syncThemeLabel();

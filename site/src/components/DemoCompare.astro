@@ -76,6 +76,14 @@
     </div>
   </div>
 
+  <div class="demo-notice" id="demoNotice" role="status" aria-live="polite" hidden>
+    <div class="demo-notice-copy">
+      <strong>WebGPU isn't available here.</strong>
+      <span>BloodSR can still run locally with CPU-WASM &mdash; slower, but no GPU or upload required.</span>
+    </div>
+    <button id="useCpuBtn" class="btn sm" type="button">Use CPU-WASM</button>
+  </div>
+
   <div class="demo-status" id="demoStatus" role="status" aria-live="polite">
     Ready &middot; drop or paste an image, or press Run 2&times;.
   </div>
