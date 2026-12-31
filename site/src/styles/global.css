@@ -16,6 +16,21 @@
   --ctrl-h: 30px;
 }
 
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #fdfcfc;
+    --surface: #f6f4f3;
+    --border: #e4dfdf;
+    --text: #141212;
+    --text-2: #5c5555;
+    --text-3: #877f7f;
+    --accent: #dc2626;
+    --tok-type: #4f4747;
+    --tok-literal: #991b1b;
+  }
+}
+
 [data-theme="light"] {
   color-scheme: light;
   --bg: #fdfcfc;
