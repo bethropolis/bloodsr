@@ -27,13 +27,8 @@ sdk/web/wasm/
 .pytest_cache/
 .ruff_cache/
 
-# Local data, outputs & third-party weights
-assets/checkpoints/
-assets/covers/
-assets/golden/
-assets/golden_bench/
-assets/out/
-assets/models/*.bsr
+# Local data, outputs & weights
+assets/
 *.pth
 *.pt
 *.ckpt

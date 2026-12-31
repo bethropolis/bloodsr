@@ -3,7 +3,7 @@
 
 Usage:
   # 1. Inspect checkpoint keys & hyperparameters first (Spike 0):
-  python3 tools/bsr_convert/convert_pth_to_bsr.py --inspect --input assets/checkpoints/model.pth
+  python3 tools/bsr_convert/convert_pth_to_bsr.py --inspect --input path/to/model.pth
 
   # 2. Convert Compact or SPAN directly to .bsr:
   python3 tools/bsr_convert/convert_pth_to_bsr.py \

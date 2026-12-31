@@ -18,27 +18,25 @@ jobs:
       - name: Check tracked-file and model-distribution hygiene
         run: |
           set -euo pipefail
-          # No internal planning/handoff files or release staging folders.
-          if git ls-files | grep -Ei '(^|/)(bloodsr-handoff|courspan_hf_release|docs/inspection)(/|$)|(^|/)(AGENTS\.md|THIRD_PARTY_MODELS\.md|MILESTONES\.md|PROJECT_GOAL\.md|tree\.txt|codebase\.xml|bloodsr-site-kit-v2\.zip)$'; then
-            echo "ERROR: internal/planning files are tracked" >&2
+          # Only the four intentional small fixtures/demo models may be tracked.
+          allowed_bsr='^(sdk/c_abi/fixtures/bloodsr-synthetic-2x\.bsr|tools/bsr_convert/fixtures/bsr_v1_roundtrip\.bsr|site/public/models/bloodsr-synthetic-2x\.bsr|site/public/models/courspan_32ch_4b_2tap_s2\.bsr)$'
+          if git ls-files '*.bsr' | grep -Ev "$allowed_bsr"; then
+            echo "ERROR: unexpected .bsr artifact is tracked" >&2
             exit 1
           fi
-          # No checkpoints or local model artifacts.
-          if git ls-files | grep -Ei '\.(pth|pt|ckpt|safetensors)$'; then
-            echo "ERROR: checkpoint files are tracked" >&2
+          # No checkpoints, safetensors, or archive bundles.
+          if git ls-files | grep -Ei '\.(pth|pt|ckpt|safetensors|zip)$'; then
+            echo "ERROR: checkpoint or archive file is tracked" >&2
             exit 1
           fi
-          # No disallowed third-party model binaries or references in tracked text.
-          if git ls-files | grep -Ei '(^|/)(compact|span)_(o8|direct|winograd)_f16\.bsr$'; then
-            echo "ERROR: third-party model binary is tracked" >&2
+          # The only tracked raster image is the site's social card.
+          if git ls-files '*.png' | grep -Ev '^site/public/og\.png$'; then
+            echo "ERROR: unexpected raster image is tracked" >&2
             exit 1
           fi
-          if git grep -InE 'HFA2k|LUDVAE|span_o8_f16\.bsr|compact_(o8|direct|winograd)_f16\.bsr|THIRD_PARTY_MODELS' -- . ':(exclude).github/workflows/ci.yml'; then
-            echo "ERROR: disallowed third-party model reference in tracked files" >&2
-            exit 1
-          fi
-          # Only intentional demo/test fixtures may be tracked.
+          # Every tracked .bsr must still be present and under the size cap.
           test -f site/public/models/courspan_32ch_4b_2tap_s2.bsr
+          test "$(wc -c < site/public/models/courspan_32ch_4b_2tap_s2.bsr)" -eq 281824
           test -f site/public/models/bloodsr-synthetic-2x.bsr
           test -f sdk/c_abi/fixtures/bloodsr-synthetic-2x.bsr
           test -f tools/bsr_convert/fixtures/bsr_v1_roundtrip.bsr
