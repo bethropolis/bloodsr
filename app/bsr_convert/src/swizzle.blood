@@ -1,0 +1,240 @@
+namespace bsr_convert.swizzle
+
+// Pre-swizzled GPU weight packers for all 6 `.bsr` v1 layouts (matching
+// tools/bsr_convert/swizzle.py). FP16 weights are rounded once from f32
+// (f64 for Winograd, rounded once to f16).
+
+pub struct PackedWeight {
+    pub bytes: Vec<u8>,
+    pub dims: [u16; 4],
+}
+
+pub struct PackedTail {
+    pub weight: Vec<u8>,
+    pub bias: Vec<u8>,
+    pub dims: [u16; 4],
+}
+
+priv fn push_f16(mut out: Vec<u8>, v: f32) {
+    let bits = std.f16.to_bits(std.f32.to_f16(v))
+    out.push((bits & 0xFFu16).to_u8())
+    out.push(((bits >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_f32(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn pad4(n: u64) -> u64 {
+    ((n + 3u64) / 4u64) * 4u64
+}
+
+priv fn pad8(n: u64) -> u64 {
+    ((n + 7u64) / 8u64) * 8u64
+}
+
+/// LAYOUT 0: VEC4_FP32 -> [C/4][4] float32 (padded with zeros).
+pub fn pack_vec4_f32(values: [f32]) -> PackedWeight {
+    let n = values.len()
+    let padded = pad4(n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(padded * 4u64)
+    let i: u64 = 0u64
+    while i < padded {
+        if i < n {
+            push_f32(mut out, values[i])
+        } else {
+            push_f32(mut out, 0.0f32)
+        }
+        i += 1u64
+    }
+    PackedWeight { bytes: move out, dims: [padded.to_u16(), 1u16, 1u16, 1u16] }
+}
+
+/// LAYOUT 1: CONV3X3_O4_HW_I4_4i4o -> [O/4][3][3][I/4][4_in][4_out] FP16.
+pub fn pack_conv3x3_o4_from(data: [f32], o: u64, ic_n: u64) -> PackedWeight {
+    let o_pad = pad4(o)
+    let i_pad = pad4(ic_n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(o_pad * i_pad * 9u64 * 2u64)
+    for oc4 in 0..(o_pad / 4u64) {
+        for khw in 0..9u64 {
+            for ic4 in 0..(i_pad / 4u64) {
+                for il in 0..4u64 {
+                    for ol in 0..4u64 {
+                        let oc = oc4 * 4u64 + ol
+                        let ic = ic4 * 4u64 + il
+                        let v: f32 = if oc < o && ic < ic_n {
+                            data[(oc * ic_n + ic) * 9u64 + khw]
+                        } else {
+                            0.0f32
+                        }
+                        push_f16(mut out, v)
+                    }
+                }
+            }
+        }
+    }
+    PackedWeight { bytes: move out, dims: [o_pad.to_u16(), i_pad.to_u16(), 3u16, 3u16] }
+}
+
+/// LAYOUT 2: CONV3X3_O8_HW_I4_4i8o -> [O/8][3][3][I/4][4_in][8_out] FP16.
+pub fn pack_conv3x3_o8_from(data: [f32], o: u64, ic_n: u64) -> PackedWeight {
+    let o_pad = pad8(o)
+    let i_pad = pad4(ic_n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(o_pad * i_pad * 9u64 * 2u64)
+    for oc8 in 0..(o_pad / 8u64) {
+        for khw in 0..9u64 {
+            for ic4 in 0..(i_pad / 4u64) {
+                for il in 0..4u64 {
+                    for ol in 0..8u64 {
+                        let oc = oc8 * 8u64 + ol
+                        let ic = ic4 * 4u64 + il
+                        let v: f32 = if oc < o && ic < ic_n {
+                            data[(oc * ic_n + ic) * 9u64 + khw]
+                        } else {
+                            0.0f32
+                        }
+                        push_f16(mut out, v)
+                    }
+                }
+            }
+        }
+    }
+    PackedWeight { bytes: move out, dims: [o_pad.to_u16(), i_pad.to_u16(), 3u16, 3u16] }
+}
+
+/// LAYOUT 3: CONV1X1_O4_I4_4i4o -> [O/4][I/4][4_in][4_out] FP16.
+pub fn pack_conv1x1_from(data: [f32], o: u64, ic_n: u64) -> PackedWeight {
+    let o_pad = pad4(o)
+    let i_pad = pad4(ic_n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(o_pad * i_pad * 2u64)
+    for oc4 in 0..(o_pad / 4u64) {
+        for ic4 in 0..(i_pad / 4u64) {
+            for il in 0..4u64 {
+                for ol in 0..4u64 {
+                    let oc = oc4 * 4u64 + ol
+                    let ic = ic4 * 4u64 + il
+                    let v: f32 = if oc < o && ic < ic_n {
+                        data[oc * ic_n + ic]
+                    } else {
+                        0.0f32
+                    }
+                    push_f16(mut out, v)
+                }
+            }
+        }
+    }
+    PackedWeight { bytes: move out, dims: [o_pad.to_u16(), i_pad.to_u16(), 1u16, 1u16] }
+}
+
+priv fn g_at(u: u64, a: u64) -> f64 {
+    if u == 0u64 {
+        if a == 0u64 { 1.0f64 } else { 0.0f64 }
+    } else if u == 1u64 {
+        0.5f64
+    } else if u == 2u64 {
+        if a == 1u64 { -0.5f64 } else { 0.5f64 }
+    } else {
+        if a == 2u64 { 1.0f64 } else { 0.0f64 }
+    }
+}
+
+/// LAYOUT 4: WINOGRAD_F2X2_16_O4_I4_4i4o -> [16_uv][O/4][I/4][4_in][4_out] FP16.
+/// U = G g G^T in FP64, rounded directly to FP16.
+pub fn pack_winograd_from(data: [f32], o: u64, ic_n: u64) -> PackedWeight {
+    let o_pad = pad4(o)
+    let i_pad = pad4(ic_n)
+    // U[(oc * i_pad + ic) * 16 + (u * 4 + v)]
+    let u_buf: Vec<f64> = Vec.filled<f64>(o_pad * i_pad * 16u64, 0.0f64)
+    let oc: u64 = 0u64
+    while oc < o_pad {
+        let ic: u64 = 0u64
+        while ic < i_pad {
+            let g: [f64; 9] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+            if oc < o && ic < ic_n {
+                let base = (oc * ic_n + ic) * 9u64
+                for k in 0..9u64 {
+                    g[k] = data[base + k].to_f64()
+                }
+            }
+            // tmp[a][v] = sum_b g[a][b] * G[v][b]
+            let tmp: [f64; 12] = [0.0f64; 12]
+            for a in 0..3u64 {
+                for v in 0..4u64 {
+                    tmp[a * 4u64 + v] = g[a * 3u64] * g_at(v, 0u64) +
+                        g[a * 3u64 + 1u64] * g_at(v, 1u64) +
+                        g[a * 3u64 + 2u64] * g_at(v, 2u64)
+                }
+            }
+            for u in 0..4u64 {
+                for v in 0..4u64 {
+                    let mut_s: f64 = 0.0f64
+                    for a in 0..3u64 {
+                        mut_s += g_at(u, a) * tmp[a * 4u64 + v]
+                    }
+                    u_buf[(oc * i_pad + ic) * 16u64 + u * 4u64 + v] = mut_s
+                }
+            }
+            ic += 1u64
+        }
+        oc += 1u64
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(o_pad * i_pad * 16u64 * 2u64)
+    for uv in 0..16u64 {
+        for oc4 in 0..(o_pad / 4u64) {
+            for ic4 in 0..(i_pad / 4u64) {
+                for il in 0..4u64 {
+                    for ol in 0..4u64 {
+                        let occ = oc4 * 4u64 + ol
+                        let icc = ic4 * 4u64 + il
+                        let val = u_buf[(occ * i_pad + icc) * 16u64 + uv]
+                        let bits = std.f16.to_bits(std.f64.to_f16(val))
+                        out.push((bits & 0xFFu16).to_u8())
+                        out.push(((bits >> 8u16) & 0xFFu16).to_u8())
+                    }
+                }
+            }
+        }
+    }
+    PackedWeight { bytes: move out, dims: [o_pad.to_u16(), i_pad.to_u16(), 4u16, 4u16] }
+}
+
+/// LAYOUT 5: TAIL_PIXSHUFFLE2X_RGBA -> [4_subpx][3][3][I/4][4_in][4_rgba] FP16
+/// + [4_subpx][4_rgba] FP32 bias (alpha bias = 1.0).
+pub fn pack_tail_from(wdata: [f32], bdata: [f32], ic_n: u64) -> PackedTail {
+    let i_pad = pad4(ic_n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 * 9u64 * i_pad * 4u64 * 2u64)
+    for subpx in 0..4u64 {
+        for khw in 0..9u64 {
+            for ic4 in 0..(i_pad / 4u64) {
+                for il in 0..4u64 {
+                    let ic = ic4 * 4u64 + il
+                    for rgba in 0..4u64 {
+                        let v: f32 = if rgba < 3u64 && ic < ic_n {
+                            let src_c = rgba * 4u64 + subpx
+                            wdata[(src_c * ic_n + ic) * 9u64 + khw]
+                        } else {
+                            0.0f32
+                        }
+                        push_f16(mut out, v)
+                    }
+                }
+            }
+        }
+    }
+    let bout: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for subpx in 0..4u64 {
+        for rgba in 0..4u64 {
+            if rgba < 3u64 {
+                push_f32(mut bout, bdata[rgba * 4u64 + subpx])
+            } else {
+                push_f32(mut bout, 1.0f32)
+            }
+        }
+    }
+    PackedTail { weight: move out, bias: move bout, dims: [16u16, i_pad.to_u16(), 3u16, 3u16] }
+}

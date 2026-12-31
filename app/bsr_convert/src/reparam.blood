@@ -1,0 +1,99 @@
+namespace bsr_convert.reparam
+
+// Exact offline Conv3XC reparameterization for SPAN in FP64 (matching
+// tools/bsr_convert/reparam.py): folds the 1x1 skip (`sk`) + 1x1->3x3->1x1
+// branch into a single 3x3 convolution.
+//
+//   shapes:
+//     sk_w:    [C_out,  C_in,   1, 1]
+//     conv0_w: [C_mid0, C_in,   1, 1]
+//     conv1_w: [C_mid1, C_mid0, 3, 3]
+//     conv2_w: [C_out,  C_mid1, 1, 1]
+//
+//   w01[o,i,khw]      = sum_m c1_w[o,m,khw] * c0_w[m,i]
+//   b01[o]            = sum_m (sum_khw c1_w[o,m,khw]) * c0_b[m] + c1_b[o]
+//   w_branch_b[o,i,k] = sum_m c2_w[o,m] * w01[m,i,k]
+//   b_branch_b[o]     = sum_m c2_w[o,m] * b01[m] + c2_b[o]
+//   w_fused[o,i,k]    = w_branch_b[o,i,k] + (k == center ? sk_w[o,i] : 0)
+//   b_fused[o]        = b_branch_b[o] + sk_b[o]
+
+pub struct FoldedConv {
+    pub weight: Vec<f32>, // [C_out][C_in][3][3]
+    pub bias: Vec<f32>,   // [C_out]
+}
+
+priv fn f64_at(v: [f32], i: u64) -> f64 {
+    v[i].to_f64()
+}
+
+pub fn fold_conv3xc(
+    sk_w: [f32],
+    sk_b: [f32],
+    c0_w: [f32],
+    c0_b: [f32],
+    c1_w: [f32],
+    c1_b: [f32],
+    c2_w: [f32],
+    c2_b: [f32],
+    c_out: u64,
+    c_in: u64,
+    c_mid0: u64,
+    c_mid1: u64,
+) -> FoldedConv {
+    // Step 1: fold conv0 (1x1) into conv1 (3x3).
+    let w01: Vec<f64> = Vec.filled<f64>(c_mid1 * c_in * 9u64, 0.0f64)
+    let b01: Vec<f64> = Vec.filled<f64>(c_mid1, 0.0f64)
+    for o in 0..c_mid1 {
+        let bsum: f64 = 0.0f64
+        for m in 0..c_mid0 {
+            let c1_base = (o * c_mid0 + m) * 9u64
+            let wsum: f64 = 0.0f64
+            for khw in 0..9u64 {
+                let wv = f64_at(c1_w, c1_base + khw)
+                wsum += wv
+                for i in 0..c_in {
+                    let c0v = f64_at(c0_w, m * c_in + i)
+                    w01[(o * c_in + i) * 9u64 + khw] += wv * c0v
+                }
+            }
+            bsum += wsum * f64_at(c0_b, m)
+        }
+        b01[o] = bsum + f64_at(c1_b, o)
+    }
+
+    // Step 2: fold conv2 (1x1) on top of (w01, b01).
+    let w_branch: Vec<f64> = Vec.filled<f64>(c_out * c_in * 9u64, 0.0f64)
+    let b_branch: Vec<f64> = Vec.filled<f64>(c_out, 0.0f64)
+    for o in 0..c_out {
+        let bsum: f64 = 0.0f64
+        for m in 0..c_mid1 {
+            let c2v = f64_at(c2_w, o * c_mid1 + m)
+            bsum += c2v * b01[m]
+            for i in 0..c_in {
+                for khw in 0..9u64 {
+                    w_branch[(o * c_in + i) * 9u64 + khw] += c2v * w01[(m * c_in + i) * 9u64 + khw]
+                }
+            }
+        }
+        b_branch[o] = bsum + f64_at(c2_b, o)
+    }
+
+    // Step 3: add the 1x1 skip branch at the center tap (khw == 4) and bias.
+    let weight: Vec<f32> = Vec.with_capacity<f32>(c_out * c_in * 9u64)
+    for o in 0..c_out {
+        for i in 0..c_in {
+            for khw in 0..9u64 {
+                let mut_v = w_branch[(o * c_in + i) * 9u64 + khw]
+                if khw == 4u64 {
+                    mut_v += f64_at(sk_w, o * c_in + i)
+                }
+                weight.push(mut_v.to_f32())
+            }
+        }
+    }
+    let bias: Vec<f32> = Vec.with_capacity<f32>(c_out)
+    for o in 0..c_out {
+        bias.push((b_branch[o] + f64_at(sk_b, o)).to_f32())
+    }
+    FoldedConv { weight: move weight, bias: move bias }
+}

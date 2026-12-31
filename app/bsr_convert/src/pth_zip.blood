@@ -1,0 +1,964 @@
+namespace bsr_convert.pth_zip
+
+// Minimal ZIP reader + safe restricted Pickle VM for modern PyTorch ZIP `.pth`
+// state_dict checkpoints (PyTorch 1.6+). No arbitrary code execution: only the
+// globals required for torch state_dict/storage reconstruction are allowed.
+
+// ---------------------------------------------------------------------------
+// ZIP reader (STORE + DEFLATE)
+// ---------------------------------------------------------------------------
+
+priv const MAX_ZIP_ENTRY_BYTES: u64 = 268435456u64 // 256 MiB per entry cap
+
+pub struct ZipEntry {
+    pub name: str,
+    pub method: u16,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+    pub local_off: u64,
+}
+
+pub struct ZipArchive {
+    pub entries: Vec<ZipEntry>,
+}
+
+pub fn parse_zip(blob: [u8]) -> ZipArchive fails { bsr_convert.common.ConvertError } {
+    if blob.len() < 22u64 {
+        fail bsr_convert.common.ConvertError { message: "Unsupported legacy/module .pth — export state_dict to .safetensors first" }
+    }
+    // Search backwards for End Of Central Directory (max ZIP comment = 65535 bytes).
+    let eocd_off: u64 = 0u64
+    let found = false
+    let pos = blob.len() - 22u64
+    let min_pos = if blob.len() > 65557u64 { blob.len() - 65557u64 } else { 0u64 }
+    while !found {
+        if bsr_convert.common.rd_u32(blob, pos) == 0x06054b50u32 {
+            eocd_off = pos
+            found = true
+        } else if pos == min_pos {
+            break
+        } else {
+            pos -= 1u64
+        }
+    }
+    if !found {
+        fail bsr_convert.common.ConvertError { message: "Unsupported legacy/module .pth — export state_dict to .safetensors first" }
+    }
+    let total_entries = bsr_convert.common.rd_u16(blob, eocd_off + 10u64).to_u64()
+    let cd_size = bsr_convert.common.rd_u32(blob, eocd_off + 12u64).to_u64()
+    let cd_off = bsr_convert.common.rd_u32(blob, eocd_off + 16u64).to_u64()
+    if total_entries == 65535u64 || cd_size == 0xFFFFFFFFu64 || cd_off == 0xFFFFFFFFu64 {
+        fail bsr_convert.common.ConvertError { message: "pth: ZIP64 archives are not supported; export state_dict to .safetensors" }
+    }
+    if cd_off > blob.len() || cd_size > blob.len() - cd_off {
+        fail bsr_convert.common.ConvertError { message: "pth: central directory out of bounds" }
+    }
+    let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(total_entries)
+    let p = cd_off
+    let i: u64 = 0u64
+    while i < total_entries {
+        if p > blob.len() || 46u64 > blob.len() - p {
+            fail bsr_convert.common.ConvertError { message: "pth: truncated central directory entry" }
+        }
+        if bsr_convert.common.rd_u32(blob, p) != 0x02014b50u32 {
+            fail bsr_convert.common.ConvertError { message: "pth: bad central directory signature" }
+        }
+        let method = bsr_convert.common.rd_u16(blob, p + 10u64)
+        let comp_size = bsr_convert.common.rd_u32(blob, p + 20u64).to_u64()
+        let uncomp_size = bsr_convert.common.rd_u32(blob, p + 24u64).to_u64()
+        let fn_len = bsr_convert.common.rd_u16(blob, p + 28u64).to_u64()
+        let extra_len = bsr_convert.common.rd_u16(blob, p + 30u64).to_u64()
+        let comment_len = bsr_convert.common.rd_u16(blob, p + 32u64).to_u64()
+        let local_off = bsr_convert.common.rd_u32(blob, p + 42u64).to_u64()
+        if p + 46u64 > blob.len() || fn_len > blob.len() - (p + 46u64) {
+            fail bsr_convert.common.ConvertError { message: "pth: ZIP entry name out of bounds" }
+        }
+        let name = try {
+            std.text.from_utf8_slice(blob[p + 46u64..p + 46u64 + fn_len])?
+        } catch {
+            _ => fail bsr_convert.common.ConvertError { message: "pth: ZIP entry name is not valid UTF-8" }
+        }
+        entries.push(ZipEntry {
+            name: name,
+            method: method,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            local_off: local_off,
+        })
+        let step = 46u64 + fn_len + extra_len + comment_len
+        if step > blob.len() - p {
+            fail bsr_convert.common.ConvertError { message: "pth: central directory entry exceeds archive" }
+        }
+        p += step
+        i += 1u64
+    }
+    ZipArchive { entries: move entries }
+}
+
+pub fn zip_find(entries: Vec<ZipEntry>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn zip_find_suffix(entries: Vec<ZipEntry>, suffix: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name.ends_with(suffix) { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn zip_read(blob: [u8], entry: ZipEntry) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    if entry.local_off > blob.len() || 30u64 > blob.len() - entry.local_off {
+        fail bsr_convert.common.ConvertError { message: "pth: ZIP local header out of bounds" }
+    }
+    if bsr_convert.common.rd_u32(blob, entry.local_off) != 0x04034b50u32 {
+        fail bsr_convert.common.ConvertError { message: "pth: bad ZIP local header signature" }
+    }
+    let fn_len = bsr_convert.common.rd_u16(blob, entry.local_off + 26u64).to_u64()
+    let extra_len = bsr_convert.common.rd_u16(blob, entry.local_off + 28u64).to_u64()
+    let data_off = entry.local_off + 30u64 + fn_len + extra_len
+    if data_off > blob.len() || entry.comp_size > blob.len() - data_off {
+        fail bsr_convert.common.ConvertError { message: "pth: ZIP entry data out of bounds" }
+    }
+    let comp = blob[data_off..data_off + entry.comp_size]
+    if entry.method == 0u16 {
+        return bsr_convert.common.copy_bytes(comp)
+    }
+    if entry.method == 8u16 {
+        if entry.uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            fail bsr_convert.common.ConvertError { message: "pth: ZIP entry exceeds 256 MiB uncompressed cap" }
+        }
+        let out: Vec<u8> = try {
+            std.compress.deflate.inflate_raw(comp, entry.uncomp_size)?
+        } catch {
+            _ => fail bsr_convert.common.ConvertError { message: "pth: DEFLATE decompression failed" }
+        }
+        if out.len() != entry.uncomp_size {
+            fail bsr_convert.common.ConvertError { message: "pth: DEFLATE size mismatch" }
+        }
+        return out
+    }
+    fail bsr_convert.common.ConvertError { message: "pth: unsupported ZIP compression method (only STORE and DEFLATE)" }
+}
+
+// ---------------------------------------------------------------------------
+// Safe restricted Pickle VM
+// ---------------------------------------------------------------------------
+
+pub struct TensorRef {
+    pub storage_kind: str,
+    pub storage_key: str,
+    pub storage_offset: u64,
+    pub shape: Vec<u64>,
+    pub stride: Vec<u64>,
+}
+
+pub enum PyVal {
+    None,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Str { value: str },
+    Mark,
+    Global { module: str, name: str },
+    Tuple { items: Vec<PyVal> },
+    List { items: Vec<PyVal> },
+    Dict { items: Vec<PyVal> },
+    Storage { kind: str, key: str },
+    Tensor { ref: TensorRef },
+}
+
+priv const OP_PROTO: u8 = 0x80u8
+priv const OP_MARK: u8 = 0x28u8
+priv const OP_EMPTY_TUPLE: u8 = 0x29u8
+priv const OP_STOP: u8 = 0x2Eu8
+priv const OP_POP: u8 = 0x30u8
+priv const OP_POP_MARK: u8 = 0x31u8
+priv const OP_DUP: u8 = 0x32u8
+priv const OP_BINFLOAT: u8 = 0x47u8
+priv const OP_BININT: u8 = 0x4Au8
+priv const OP_BININT1: u8 = 0x4Bu8
+priv const OP_BININT2: u8 = 0x4Du8
+priv const OP_NONE: u8 = 0x4Eu8
+priv const OP_BINPERSID: u8 = 0x51u8
+priv const OP_REDUCE: u8 = 0x52u8
+priv const OP_BINSTRING: u8 = 0x54u8
+priv const OP_SHORT_BINSTRING: u8 = 0x55u8
+priv const OP_BINUNICODE: u8 = 0x58u8
+priv const OP_APPEND: u8 = 0x61u8
+priv const OP_BUILD: u8 = 0x62u8
+priv const OP_GLOBAL: u8 = 0x63u8
+priv const OP_DICT: u8 = 0x64u8
+priv const OP_APPENDS: u8 = 0x65u8
+priv const OP_GET: u8 = 0x67u8
+priv const OP_BINGET: u8 = 0x68u8
+priv const OP_LONG_BINGET: u8 = 0x6Au8
+priv const OP_LIST: u8 = 0x6Cu8
+priv const OP_PUT: u8 = 0x70u8
+priv const OP_BINPUT: u8 = 0x71u8
+priv const OP_LONG_BINPUT: u8 = 0x72u8
+priv const OP_SETITEM: u8 = 0x73u8
+priv const OP_TUPLE: u8 = 0x74u8
+priv const OP_SETITEMS: u8 = 0x75u8
+priv const OP_EMPTY_LIST: u8 = 0x5Du8
+priv const OP_EMPTY_DICT: u8 = 0x7Du8
+priv const OP_NEWOBJ: u8 = 0x81u8
+priv const OP_TUPLE1: u8 = 0x85u8
+priv const OP_TUPLE2: u8 = 0x86u8
+priv const OP_TUPLE3: u8 = 0x87u8
+priv const OP_NEWTRUE: u8 = 0x88u8
+priv const OP_NEWFALSE: u8 = 0x89u8
+priv const OP_LONG1: u8 = 0x8Au8
+priv const OP_LONG4: u8 = 0x8Bu8
+priv const OP_SHORT_BINUNICODE: u8 = 0x8Cu8
+priv const OP_BINUNICODE8: u8 = 0x8Du8
+priv const OP_EMPTY_SET: u8 = 0x8Fu8
+priv const OP_ADDITEMS: u8 = 0x90u8
+priv const OP_FROZENSET: u8 = 0x91u8
+priv const OP_NEWOBJ_EX: u8 = 0x92u8
+priv const OP_STACK_GLOBAL: u8 = 0x93u8
+priv const OP_MEMOIZE: u8 = 0x94u8
+priv const OP_FRAME: u8 = 0x95u8
+
+priv fn bad(msg: str) -> bsr_convert.common.ConvertError {
+    bsr_convert.common.ConvertError { message: msg.clone() }
+}
+
+priv fn pop_val(mut st: Vec<PyVal>) -> PyVal fails { bsr_convert.common.ConvertError } {
+    try {
+        st.pop()?
+    } catch {
+        _ => fail bad("pth: pickle stack underflow")
+    }
+}
+
+priv fn pop_to_mark(mut st: Vec<PyVal>) -> Vec<PyVal> fails { bsr_convert.common.ConvertError } {
+    let items: Vec<PyVal> = Vec.new<PyVal>()
+    let saw_mark = false
+    while !saw_mark {
+        let v = pop_val(mut st)?
+        match v {
+            .Mark => saw_mark = true,
+            _ => items.push(move v),
+        }
+    }
+    items.reverse()
+    items
+}
+
+priv fn global_allowed(module: str, name: str) -> bool {
+    if module == "collections" && name == "OrderedDict" { return true }
+    if module == "torch._utils" && name == "_rebuild_tensor_v2" { return true }
+    if module == "torch" && (name == "FloatStorage" || name == "HalfStorage" ||
+        name == "BFloat16Storage" || name == "DoubleStorage") {
+        return true
+    }
+    false
+}
+
+priv fn check_global(module: str, name: str) -> PyVal fails { bsr_convert.common.ConvertError } {
+    if !global_allowed(module, name) {
+        fail bad("Unsupported legacy/module .pth — export state_dict to .safetensors first (blocked pickle global `${module}.${name}`)")
+    }
+    PyVal.Global { module: module.clone(), name: name.clone() }
+}
+
+priv fn read_bytes_slice(blob: [u8], pos: u64, n: u64) -> [u8] fails { bsr_convert.common.ConvertError } {
+    if pos > blob.len() || n > blob.len() - pos {
+        fail bad("pth: pickle truncated")
+    }
+    blob[pos..pos + n]
+}
+
+priv fn read_utf8(blob: [u8], pos: u64, n: u64) -> str fails { bsr_convert.common.ConvertError } {
+    let sl = read_bytes_slice(blob, pos, n)?
+    try {
+        std.text.from_utf8_slice(sl)?
+    } catch {
+        _ => fail bad("pth: pickle string is not valid UTF-8")
+    }
+}
+
+priv fn signed_le(bytes: [u8]) -> i64 {
+    let n = bytes.len()
+    if n == 0u64 { return 0i64 }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && i < 8u64 {
+        v |= bytes[i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    if n < 8u64 {
+        let sign_bit = 1u64 << (n * 8u64 - 1u64)
+        if (v & sign_bit) != 0u64 {
+            // sign-extend to 64 bits
+            let mask = (1u64 << (n * 8u64)) - 1u64
+            let inv = (~v) & mask
+            return -((inv + 1u64).to_i64())
+        }
+    }
+    v.to_i64()
+}
+
+pub fn parse_pickle(blob: [u8]) -> PyVal fails { bsr_convert.common.ConvertError } {
+    let st: Vec<PyVal> = Vec.new<PyVal>()
+    let memo: std.Map<u64, PyVal> = std.Map.new<u64, PyVal>()
+    let memo_next: u64 = 0u64
+    let pos: u64 = 0u64
+    let done = false
+    while !done {
+        if pos >= blob.len() {
+            fail bad("pth: pickle ended without STOP")
+        }
+        let op = blob[pos]
+        pos += 1u64
+        if op == OP_PROTO {
+            let b = read_bytes_slice(blob, pos, 1u64)?
+            let proto = b[0].to_u64()
+            pos += 1u64
+            if proto < 2u64 || proto > 5u64 {
+                fail bad("pth: unsupported pickle protocol (expected 2..5)")
+            }
+        } else if op == OP_FRAME {
+            let _ = read_bytes_slice(blob, pos, 8u64)?
+            pos += 8u64
+        } else if op == OP_STOP {
+            done = true
+        } else if op == OP_MARK {
+            st.push(PyVal.Mark)
+        } else if op == OP_EMPTY_DICT {
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            st.push(PyVal.Dict { items: move items })
+        } else if op == OP_EMPTY_LIST {
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            st.push(PyVal.List { items: move items })
+        } else if op == OP_EMPTY_TUPLE {
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_DICT {
+            let items = pop_to_mark(mut st)?
+            if items.len() == 0u64 || (items.len() % 2u64) != 0u64 {
+                fail bad("pth: malformed DICT opcode")
+            }
+            st.push(PyVal.Dict { items: move items })
+        } else if op == OP_LIST {
+            let items = pop_to_mark(mut st)?
+            st.push(PyVal.List { items: move items })
+        } else if op == OP_TUPLE {
+            let items = pop_to_mark(mut st)?
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_TUPLE1 {
+            let a = pop_val(mut st)?
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            items.push(move a)
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_TUPLE2 {
+            let b = pop_val(mut st)?
+            let a = pop_val(mut st)?
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            items.push(move a)
+            items.push(move b)
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_TUPLE3 {
+            let c = pop_val(mut st)?
+            let b = pop_val(mut st)?
+            let a = pop_val(mut st)?
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            items.push(move a)
+            items.push(move b)
+            items.push(move c)
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_BININT || op == OP_BININT1 || op == OP_BININT2 {
+            let n: u64 = if op == OP_BININT {
+                4u64
+            } else if op == OP_BININT1 {
+                1u64
+            } else {
+                2u64
+            }
+            let sl = read_bytes_slice(blob, pos, n)?
+            pos += n
+            let v: i64 = if op == OP_BININT1 {
+                sl[0].to_i64()
+            } else if op == OP_BININT2 {
+                (sl[0].to_u64() | (sl[1].to_u64() << 8u64)).to_i64()
+            } else {
+                signed_le(sl)
+            }
+            st.push(PyVal.Int { value: v })
+        } else if op == OP_LONG1 || op == OP_LONG4 {
+            let n: u64 = if op == OP_LONG1 {
+                let sl = read_bytes_slice(blob, pos, 1u64)?
+                pos += 1u64
+                sl[0].to_u64()
+            } else {
+                let sl = read_bytes_slice(blob, pos, 4u64)?
+                pos += 4u64
+                bsr_convert.common.rd_u32(sl, 0u64).to_u64()
+            }
+            if n > 8u64 {
+                fail bad("pth: pickle integer wider than 64 bits is not supported")
+            }
+            let sl = read_bytes_slice(blob, pos, n)?
+            pos += n
+            let v = signed_le(sl)
+            st.push(PyVal.Int { value: v })
+        } else if op == OP_BINFLOAT {
+            let sl = read_bytes_slice(blob, pos, 8u64)?
+            pos += 8u64
+            let bits = std.bytes.load_u64_be(sl, 0u64)
+            st.push(PyVal.Float { value: std.f64.from_bits(bits) })
+        } else if op == OP_NEWTRUE {
+            st.push(PyVal.Bool { value: true })
+        } else if op == OP_NEWFALSE {
+            st.push(PyVal.Bool { value: false })
+        } else if op == OP_NONE {
+            st.push(PyVal.None)
+        } else if op == OP_BINUNICODE || op == OP_SHORT_BINUNICODE || op == OP_BINUNICODE8 ||
+                  op == OP_BINSTRING || op == OP_SHORT_BINSTRING {
+            let n: u64 = if op == OP_SHORT_BINUNICODE || op == OP_SHORT_BINSTRING {
+                let sl = read_bytes_slice(blob, pos, 1u64)?
+                pos += 1u64
+                sl[0].to_u64()
+            } else if op == OP_BINUNICODE || op == OP_BINSTRING {
+                let sl = read_bytes_slice(blob, pos, 4u64)?
+                pos += 4u64
+                bsr_convert.common.rd_u32(sl, 0u64).to_u64()
+            } else {
+                let sl = read_bytes_slice(blob, pos, 8u64)?
+                pos += 8u64
+                bsr_convert.common.rd_u64(sl, 0u64)
+            }
+            let s = read_utf8(blob, pos, n)?
+            pos += n
+            st.push(PyVal.Str { value: s })
+        } else if op == OP_GLOBAL {
+            let m_end = find_newline(blob, pos)?
+            let module = read_utf8(blob, pos, m_end - pos)?
+            let n_start = m_end + 1u64
+            let n_end = find_newline(blob, n_start)?
+            let name = read_utf8(blob, n_start, n_end - n_start)?
+            pos = n_end + 1u64
+            let g = check_global(module, name)?
+            st.push(move g)
+        } else if op == OP_STACK_GLOBAL {
+            let name_v = pop_val(mut st)?
+            let module_v = pop_val(mut st)?
+            match module_v {
+                .Str { value } => {
+                    match name_v {
+                        .Str { value: nv } => {
+                            let g = check_global(value, nv)?
+                            st.push(move g)
+                        }
+                        _ => fail bad("pth: STACK_GLOBAL requires string name"),
+                    }
+                }
+                _ => fail bad("pth: STACK_GLOBAL requires string module"),
+            }
+        } else if op == OP_REDUCE {
+            let args = pop_val(mut st)?
+            let func = pop_val(mut st)?
+            let reduced = reduce_call(func, args)?
+            st.push(move reduced)
+        } else if op == OP_BUILD {
+            let state = pop_val(mut st)?
+            let obj = pop_val(mut st)?
+            let _ = state
+            st.push(move obj)
+        } else if op == OP_BINPERSID {
+            let pid = pop_val(mut st)?
+            let storage = persistent_id_to_storage(pid)?
+            st.push(move storage)
+        } else if op == OP_SETITEM {
+            let value = pop_val(mut st)?
+            let key = pop_val(mut st)?
+            let container = pop_val(mut st)?
+            match container {
+                .Dict { items } => {
+                    let out: Vec<PyVal> = items
+                    out.push(move key)
+                    out.push(move value)
+                    st.push(PyVal.Dict { items: move out })
+                }
+                _ => fail bad("pth: SETITEM target is not a dict"),
+            }
+        } else if op == OP_SETITEMS {
+            let pairs = pop_to_mark(mut st)?
+            if (pairs.len() % 2u64) != 0u64 {
+                fail bad("pth: SETITEMS needs key/value pairs")
+            }
+            let container = pop_val(mut st)?
+            match container {
+                .Dict { items } => {
+                    let out: Vec<PyVal> = items
+                    for item in pairs {
+                        out.push(item.clone())
+                    }
+                    st.push(PyVal.Dict { items: move out })
+                }
+                _ => fail bad("pth: SETITEMS target is not a dict"),
+            }
+        } else if op == OP_APPEND {
+            let value = pop_val(mut st)?
+            let container = pop_val(mut st)?
+            match container {
+                .List { items } => {
+                    let out: Vec<PyVal> = items
+                    out.push(move value)
+                    st.push(PyVal.List { items: move out })
+                }
+                _ => fail bad("pth: APPEND target is not a list"),
+            }
+        } else if op == OP_APPENDS {
+            let values = pop_to_mark(mut st)?
+            let container = pop_val(mut st)?
+            match container {
+                .List { items } => {
+                    let out: Vec<PyVal> = items
+                    for v in values {
+                        out.push(v.clone())
+                    }
+                    st.push(PyVal.List { items: move out })
+                }
+                _ => fail bad("pth: APPENDS target is not a list"),
+            }
+        } else if op == OP_EMPTY_SET {
+            let items: Vec<PyVal> = Vec.new<PyVal>()
+            st.push(PyVal.List { items: move items })
+        } else if op == OP_ADDITEMS {
+            let values = pop_to_mark(mut st)?
+            let container = pop_val(mut st)?
+            match container {
+                .List { items } => {
+                    let out: Vec<PyVal> = items
+                    for v in values {
+                        out.push(v.clone())
+                    }
+                    st.push(PyVal.List { items: move out })
+                }
+                _ => fail bad("pth: ADDITEMS target is not a set"),
+            }
+        } else if op == OP_FROZENSET {
+            let items = pop_to_mark(mut st)?
+            st.push(PyVal.Tuple { items: move items })
+        } else if op == OP_BINPUT || op == OP_LONG_BINPUT {
+            let n: u64 = if op == OP_BINPUT {
+                let sl = read_bytes_slice(blob, pos, 1u64)?
+                pos += 1u64
+                sl[0].to_u64()
+            } else {
+                let sl = read_bytes_slice(blob, pos, 4u64)?
+                pos += 4u64
+                bsr_convert.common.rd_u32(sl, 0u64).to_u64()
+            }
+            if st.len() == 0u64 { fail bad("pth: memo put on empty stack") }
+            let top = st[st.len() - 1u64].clone()
+            memo.insert(n, move top)
+            if n + 1u64 > memo_next { memo_next = n + 1u64 }
+        } else if op == OP_MEMOIZE {
+            if st.len() == 0u64 { fail bad("pth: MEMOIZE on empty stack") }
+            let top = st[st.len() - 1u64].clone()
+            memo.insert(memo_next, move top)
+            memo_next += 1u64
+        } else if op == OP_BINGET || op == OP_LONG_BINGET {
+            let n: u64 = if op == OP_BINGET {
+                let sl = read_bytes_slice(blob, pos, 1u64)?
+                pos += 1u64
+                sl[0].to_u64()
+            } else {
+                let sl = read_bytes_slice(blob, pos, 4u64)?
+                pos += 4u64
+                bsr_convert.common.rd_u32(sl, 0u64).to_u64()
+            }
+            let _ = read_bytes_slice(blob, 0u64, 0u64)?
+            match memo.lookup(n) {
+                .Some(v) => st.push(move v),
+                .None => fail bad("pth: pickle memo reference missing"),
+            }
+        } else if op == OP_GET {
+            let sl = read_bytes_slice(blob, pos, 1u64)?
+            pos += 1u64
+            let n = sl[0].to_u64()
+            match memo.lookup(n) {
+                .Some(v) => st.push(move v),
+                .None => fail bad("pth: pickle memo reference missing"),
+            }
+        } else if op == OP_PUT {
+            let sl = read_bytes_slice(blob, pos, 1u64)?
+            pos += 1u64
+            let n = sl[0].to_u64()
+            if st.len() == 0u64 { fail bad("pth: MEMOIZE on empty stack") }
+            let top = st[st.len() - 1u64].clone()
+            memo.insert(n, move top)
+        } else if op == OP_POP {
+            let _ = pop_val(mut st)?
+        } else if op == OP_POP_MARK {
+            let _ = pop_to_mark(mut st)?
+        } else if op == OP_DUP {
+            if st.len() == 0u64 { fail bad("pth: DUP on empty stack") }
+            let top = st[st.len() - 1u64].clone()
+            st.push(move top)
+        } else if op == OP_NEWOBJ || op == OP_NEWOBJ_EX {
+            let args = if op == OP_NEWOBJ {
+                pop_val(mut st)?
+            } else {
+                let _kwargs = pop_val(mut st)?
+                pop_val(mut st)?
+            }
+            let cls = pop_val(mut st)?
+            let reduced = reduce_call(cls, args)?
+            st.push(move reduced)
+        } else {
+            fail bad("pth: unsupported pickle opcode")
+        }
+    }
+    if st.len() == 0u64 {
+        fail bad("pth: pickle produced no value")
+    }
+    pop_val(mut st)?
+}
+
+priv fn find_newline(blob: [u8], pos: u64) -> u64 fails { bsr_convert.common.ConvertError } {
+    let p = pos
+    while p < blob.len() {
+        if blob[p] == 10u8 { return p }
+        p += 1u64
+    }
+    fail bad("pth: unterminated GLOBAL string in pickle")
+}
+
+priv fn reduce_call(func: PyVal, args: PyVal) -> PyVal fails { bsr_convert.common.ConvertError } {
+    let items: Vec<PyVal> = Vec.new<PyVal>()
+    match args {
+        .Tuple { items: tup } => {
+            for x in tup { items.push(x.clone()) }
+        }
+        _ => fail bad("pth: REDUCE args must be a tuple"),
+    }
+    match func {
+        .Global { module, name } => {
+            if module == "collections" && name == "OrderedDict" {
+                let d: Vec<PyVal> = Vec.new<PyVal>()
+                if items.len() != 0u64 {
+                    fail bad("pth: OrderedDict constructor arguments are not supported")
+                }
+                return PyVal.Dict { items: move d }
+            }
+            if module == "torch._utils" && name == "_rebuild_tensor_v2" {
+                if items.len() < 4u64 {
+                    fail bad("pth: _rebuild_tensor_v2 needs storage, offset, size, stride")
+                }
+                let kind = ""
+                let key = ""
+                match items[0u64] {
+                    .Storage { kind: k, key: st_key } => {
+                        kind = k.clone()
+                        key = st_key.clone()
+                    }
+                    _ => fail bad("pth: _rebuild_tensor_v2 storage is not a persistent storage id"),
+                }
+                let off_i: i64 = match items[1u64] {
+                    .Int { value } => value,
+                    _ => fail bad("pth: _rebuild_tensor_v2 storage_offset must be an int"),
+                }
+                if off_i < 0i64 { fail bad("pth: negative storage_offset") }
+                let shape: Vec<u64> = Vec.new<u64>()
+                match items[2u64] {
+                    .Tuple { items: tup } => {
+                        if tup.len() > 4u64 { fail bad("pth: tensor rank > 4 is not supported") }
+                        for x in tup {
+                            match x {
+                                .Int { value } => {
+                                    if value < 0i64 { fail bad("pth: negative tensor dimension") }
+                                    shape.push(value.to_u64())
+                                }
+                                _ => fail bad("pth: tensor size entry is not an int"),
+                            }
+                        }
+                    }
+                    _ => fail bad("pth: _rebuild_tensor_v2 size must be a tuple"),
+                }
+                let stride: Vec<u64> = Vec.new<u64>()
+                match items[3u64] {
+                    .Tuple { items: tup } => {
+                        if tup.len() != shape.len() {
+                            fail bad("pth: tensor stride rank mismatch")
+                        }
+                        for x in tup {
+                            match x {
+                                .Int { value } => {
+                                    if value < 0i64 { fail bad("pth: negative tensor stride") }
+                                    stride.push(value.to_u64())
+                                }
+                                _ => fail bad("pth: tensor stride entry is not an int"),
+                            }
+                        }
+                    }
+                    _ => fail bad("pth: _rebuild_tensor_v2 stride must be a tuple"),
+                }
+                return PyVal.Tensor {
+                    ref: TensorRef {
+                        storage_kind: kind.clone(),
+                        storage_key: key.clone(),
+                        storage_offset: off_i.to_u64(),
+                        shape: move shape,
+                        stride: move stride,
+                    },
+                }
+            }
+            fail bad("pth: unsupported REDUCE target `${module}.${name}`")
+        }
+        _ => fail bad("pth: REDUCE target is not a global function"),
+    }
+}
+
+priv fn persistent_id_to_storage(pid: PyVal) -> PyVal fails { bsr_convert.common.ConvertError } {
+    match pid {
+        .Tuple { items } => {
+            if items.len() < 3u64 {
+                fail bad("pth: malformed persistent storage id")
+            }
+            let kind = ""
+            match items[1u64] {
+                .Global { module, name } => {
+                    let _ = module
+                    kind = name.clone()
+                }
+                .Str { value } => kind = value.clone(),
+                _ => fail bad("pth: unsupported storage type in persistent id"),
+            }
+            if !(kind == "FloatStorage" || kind == "HalfStorage" ||
+                 kind == "BFloat16Storage" || kind == "DoubleStorage") {
+                fail bad("pth: unsupported storage type `${kind}`")
+            }
+            let key = ""
+            match items[2u64] {
+                .Str { value } => key = value.clone(),
+                _ => fail bad("pth: persistent storage key must be a string"),
+            }
+            PyVal.Storage { kind: kind.clone(), key: key.clone() }
+        }
+        _ => fail bad("pth: BINPERSID value is not a tuple"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage decoding -> Tensor
+// ---------------------------------------------------------------------------
+
+pub fn storage_elem_size(kind: str) -> u64 {
+    if kind == "HalfStorage" || kind == "BFloat16Storage" { return 2u64 }
+    if kind == "FloatStorage" { return 4u64 }
+    if kind == "DoubleStorage" { return 8u64 }
+    0u64
+}
+
+pub fn storage_dtype_code(kind: str) -> u8 {
+    if kind == "HalfStorage" { return bsr_convert.common.DTYPE_F16 }
+    if kind == "BFloat16Storage" { return bsr_convert.common.DTYPE_BF16 }
+    if kind == "DoubleStorage" { return bsr_convert.common.DTYPE_F64 }
+    bsr_convert.common.DTYPE_F32
+}
+
+pub fn read_storage_value(store: [u8], kind: str, index: u64) -> f32 fails { bsr_convert.common.ConvertError } {
+    let es = storage_elem_size(kind)
+    if es == 0u64 { fail bad("pth: unknown storage kind `${kind}`") }
+    let count = store.len() / es
+    if index >= count {
+        fail bad("pth: tensor storage access out of bounds")
+    }
+    let off = index * es
+    if off > store.len() || es > store.len() - off {
+        fail bad("pth: tensor storage access out of bounds")
+    }
+    if kind == "HalfStorage" {
+        return std.f16.from_bits(bsr_convert.common.rd_u16(store, off)).to_f32()
+    }
+    if kind == "BFloat16Storage" {
+        return std.f32.from_bits(bsr_convert.common.rd_u16(store, off).to_u32() << 16u32)
+    }
+    if kind == "DoubleStorage" {
+        return bsr_convert.common.rd_f64(store, off).to_f32()
+    }
+    bsr_convert.common.rd_f32(store, off)
+}
+
+pub fn decode_tensor(
+    name: str,
+    kind: str,
+    store: [u8],
+    storage_offset: u64,
+    shape: Vec<u64>,
+    stride: Vec<u64>,
+) -> bsr_convert.common.Tensor fails { bsr_convert.common.ConvertError } {
+    let rank = shape.len()
+    let shp: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+    let numel: u64 = 1u64
+    let i: u64 = 0u64
+    while i < rank {
+        shp[i] = shape[i]
+        numel = numel * shape[i]
+        i += 1u64
+    }
+    // Determine whether the tensor is contiguous in storage order.
+    let expected: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+    let acc: u64 = 1u64
+    let j: u64 = rank
+    while j > 0u64 {
+        j -= 1u64
+        expected[j] = acc
+        acc = acc * shape[j]
+    }
+    let contiguous = rank <= 4u64
+    let k: u64 = 0u64
+    while k < rank && contiguous {
+        if shape[k] > 1u64 && stride[k] != expected[k] { contiguous = false }
+        k += 1u64
+    }
+    let st: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let si: u64 = 0u64
+    while si < rank {
+        st[si] = stride[si]
+        si += 1u64
+    }
+    let data: Vec<f32> = Vec.with_capacity<f32>(numel)
+    if contiguous {
+        let n: u64 = 0u64
+        while n < numel {
+            data.push(read_storage_value(store, kind, storage_offset + n)?)
+            n += 1u64
+        }
+    } else {
+        // Generic strided gather for rank <= 4 (shape is padded with 1s, C order:
+        // the last dimension varies fastest).
+        let n: u64 = 0u64
+        while n < numel {
+            let rem = n
+            let c0 = (rem / (shp[1u64] * shp[2u64] * shp[3u64])) % shp[0u64]
+            let r1 = rem % (shp[1u64] * shp[2u64] * shp[3u64])
+            let c1 = (r1 / (shp[2u64] * shp[3u64])) % shp[1u64]
+            let r2 = r1 % (shp[2u64] * shp[3u64])
+            let c2 = (r2 / shp[3u64]) % shp[2u64]
+            let c3 = r2 % shp[3u64]
+            let sidx = storage_offset + c0 * st[0u64] + c1 * st[1u64] + c2 * st[2u64] + c3 * st[3u64]
+            data.push(read_storage_value(store, kind, sidx)?)
+            n += 1u64
+        }
+    }
+    bsr_convert.common.Tensor {
+        name: name.clone(),
+        dtype: storage_dtype_code(kind),
+        rank: rank,
+        shape: shp,
+        data: move data,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// .pth loader
+// ---------------------------------------------------------------------------
+
+priv fn prefix_of_data_pkl(name: str) -> str {
+    if name.len() >= 8u64 {
+        return name[0u64..name.len() - 8u64].clone()
+    }
+    ""
+}
+
+pub fn load_pth_tensors(blob: [u8]) -> Vec<bsr_convert.common.Tensor> fails { bsr_convert.common.ConvertError } {
+    let zip = parse_zip(blob)?
+    let zentries = zip.entries
+    let pkl_opt = zip_find_suffix(zentries, "data.pkl")
+    let .Some(pkl_idx) = pkl_opt else {
+        fail bad("Unsupported legacy/module .pth — export state_dict to .safetensors first")
+    }
+    let prefix = prefix_of_data_pkl(zentries[pkl_idx].name)
+
+    // Validate byteorder if present.
+    match zip_find(zentries, "${prefix}byteorder") {
+        .Some(bo_idx) => {
+            let bo = zip_read(blob, zentries[bo_idx])?
+            let txt = try { std.text.from_utf8_slice(bo.view_of())? } catch { _ => "little" }
+            if !txt.starts_with("little") {
+                fail bad("pth: big-endian checkpoints are not supported")
+            }
+        }
+        .None => (),
+    }
+
+    let pkl_bytes = zip_read(blob, zentries[pkl_idx])?
+    let root = parse_pickle(pkl_bytes)?
+    let sd = unwrap_state_dict(root)?
+
+    let tensors: Vec<bsr_convert.common.Tensor> = Vec.new<bsr_convert.common.Tensor>()
+    match sd {
+        .Dict { items } => {
+            let i: u64 = 0u64
+            while i + 1u64 < items.len() {
+                let key_v = items[i]
+                let val_v = items[i + 1u64]
+                match key_v {
+                    .Str { value } => {
+                        match val_v {
+                            .Tensor { ref } => {
+                                let entry_name = "${prefix}data/${ref.storage_key}"
+                                let entry_opt = zip_find(zentries, entry_name)
+                                let .Some(entry_idx) = entry_opt else {
+                                    fail bad("pth: missing ZIP storage data for tensor `${value}`")
+                                }
+                                let store = zip_read(blob, zentries[entry_idx])?
+                                let t = decode_tensor(value, ref.storage_kind, store.view_of(),
+                                    ref.storage_offset, ref.shape, ref.stride)?
+                                tensors.push(move t)
+                            }
+                            _ => (),
+                        }
+                    }
+                    _ => (),
+                }
+                i += 2u64
+            }
+        }
+        _ => fail bad("pth: top-level object is not a state_dict"),
+    }
+    tensors
+}
+
+priv fn is_wrapper_key(name: str) -> bool {
+    name == "params_ema" || name == "params" || name == "state_dict" ||
+        name == "model" || name == "model_state_dict" || name == "net_g"
+}
+
+priv fn unwrap_state_dict(root: PyVal) -> PyVal fails { bsr_convert.common.ConvertError } {
+    match root {
+        .Dict { items } => {
+            let i: u64 = 0u64
+            while i + 1u64 < items.len() {
+                match items[i] {
+                    .Str { value } => {
+                        if is_wrapper_key(value) {
+                            match items[i + 1u64] {
+                                .Dict { items: inner } => {
+                                    let _ = inner
+                                    return items[i + 1u64].clone()
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                i += 2u64
+            }
+            return root.clone()
+        }
+        _ => fail bad("Unsupported legacy/module .pth — export state_dict to .safetensors first"),
+    }
+}

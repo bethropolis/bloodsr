@@ -1,0 +1,9 @@
+// Pure backend-neutral planner, unified configuration, metadata reader, and dispatch schedule.
+// INVARIANT: caps: [] — zero host I/O, zero FFI, zero network.
+Package {
+    name: "bsr_plan"
+    caps: []
+    deps: [
+        Dep { name: "bsr_format" }
+    ]
+}

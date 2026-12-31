@@ -1,0 +1,1063 @@
+namespace bsr_convert.graph
+
+// Compact (SRVGGNetCompact) and SPAN graph builders for `.bsr` v1, mirroring
+// the exact op/tensor/slot creation order of tools/bsr_convert/convert_pth_to_bsr.py.
+
+pub const MODE_DIRECT: u8 = 0u8
+pub const MODE_O8: u8 = 1u8
+pub const MODE_WINOGRAD: u8 = 2u8
+
+pub const SPAN_RGB_MEAN_R: f32 = 0.4488f32
+pub const SPAN_RGB_MEAN_G: f32 = 0.4371f32
+pub const SPAN_RGB_MEAN_B: f32 = 0.4040f32
+pub const SPAN_IMG_RANGE: f32 = 255.0f32
+
+pub struct NormConfig {
+    pub has_in_mean: bool,
+    pub in_mean: [f32; 3],
+    pub has_in_scale: bool,
+    pub in_scale: f32,
+    pub has_out_mean: bool,
+    pub out_mean: [f32; 3],
+    pub has_out_scale: bool,
+    pub out_scale: f32,
+}
+
+pub fn default_norm() -> NormConfig {
+    NormConfig {
+        has_in_mean: false,
+        in_mean: [0.0f32, 0.0f32, 0.0f32],
+        has_in_scale: false,
+        in_scale: 1.0f32,
+        has_out_mean: false,
+        out_mean: [0.0f32, 0.0f32, 0.0f32],
+        has_out_scale: false,
+        out_scale: 1.0f32,
+    }
+}
+
+pub fn parse_mode(s: str) -> u8 fails { bsr_convert.common.ConvertError } {
+    if s == "direct" { return MODE_DIRECT }
+    if s == "o8" { return MODE_O8 }
+    if s == "winograd" { return MODE_WINOGRAD }
+    fail bsr_convert.common.ConvertError { message: "unsupported mode `${s}` (expected direct, o8 or winograd)" }
+}
+
+pub fn mode_name(mode: u8) -> str {
+    if mode == MODE_O8 { return "o8" }
+    if mode == MODE_WINOGRAD { return "winograd" }
+    "direct"
+}
+
+/// Validates a feature width for `.bsr` v1:
+/// - any positive multiple of 4 works for O4 `direct` and Winograd (4-channel lanes);
+/// - `o8` packs 8 output channels per thread block, so it additionally requires a multiple of 8.
+pub fn validate_num_feat(nf: u64, mode: u8, arch: str) fails { bsr_convert.common.ConvertError } {
+    if nf == 0u64 || (nf % 4u64) != 0u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "${arch}: num_feat=${nf} must be a positive multiple of 4 (direct/winograd pack 4-channel f16vec4 lanes)"
+        }
+    }
+    if mode == MODE_O8 && (nf % 8u64) != 0u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "${arch}: num_feat=${nf} is not a multiple of 8; --mode o8 requires num_feat % 8 == 0 (use --mode direct or --mode winograd)"
+        }
+    }
+    if nf > 65532u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "${arch}: num_feat=${nf} exceeds the 16-bit slot channel limit"
+        }
+    }
+}
+
+pub fn detect_arch(tensors: Vec<bsr_convert.common.Tensor>) -> str fails { bsr_convert.common.ConvertError } {
+    let has_body0 = false
+    let has_span = false
+    let i: u64 = 0u64
+    while i < tensors.len() {
+        let name = tensors[i].name
+        if name.starts_with("body.0.weight") { has_body0 = true }
+        if name.contains("block_1") || name.contains("conv_cat") || name.starts_with("conv_1.") { has_span = true }
+        i += 1u64
+    }
+    if has_body0 { return "compact" }
+    if has_span { return "span" }
+    fail bsr_convert.common.ConvertError {
+        message: "unrecognized checkpoint structure (expected SRVGGNetCompact body.* or SPAN block_*/conv_cat keys)"
+    }
+}
+
+pub fn require_tensor(tensors: Vec<bsr_convert.common.Tensor>, name: str) -> u64 fails { bsr_convert.common.ConvertError } {
+    match bsr_convert.common.find_tensor(tensors, name) {
+        .Some(i) => i,
+        .None => fail bsr_convert.common.ConvertError { message: "checkpoint is missing tensor `${name}`" },
+    }
+}
+
+priv fn opt_tensor(tensors: Vec<bsr_convert.common.Tensor>, name: str) -> Option<u64> {
+    bsr_convert.common.find_tensor(tensors, name)
+}
+
+// ---------------------------------------------------------------------------
+// Shared packing helpers
+// ---------------------------------------------------------------------------
+
+priv struct PackedConv3x3 {
+    bytes: Vec<u8>,
+    dims: [u16; 4],
+    layout: u8,
+    opcode: u16,
+    scratch: u16,
+}
+
+priv fn pack_conv3x3(data: [f32], o: u64, ic: u64, mode: u8, wino_ws: u16) -> PackedConv3x3 {
+    // Winograd F(2x2,3x3) workspace holds up to MAX_IC4 = 16 -> 64 channels and requires
+    // equal 4-channel padded in/out widths; wider layers fall back to O4 layout.
+    if mode == MODE_WINOGRAD && ic >= 16u64 && o >= 16u64 && ic <= 64u64 && o <= 64u64 &&
+       ((ic + 3u64) / 4u64) == ((o + 3u64) / 4u64) {
+        let p = bsr_convert.swizzle.pack_winograd_from(data, o, ic)
+        return PackedConv3x3 {
+            bytes: move p.bytes,
+            dims: p.dims,
+            layout: bsr_format.LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O,
+            opcode: bsr_format.OP_CONV3X3_WINOGRAD_F2X2,
+            scratch: wino_ws,
+        }
+    }
+    if mode == MODE_O8 {
+        let p = bsr_convert.swizzle.pack_conv3x3_o8_from(data, o, ic)
+        return PackedConv3x3 {
+            bytes: move p.bytes,
+            dims: p.dims,
+            layout: bsr_format.LAYOUT_CONV3X3_O8_HW_I4_4I8O,
+            opcode: bsr_format.OP_CONV3X3_DIRECT,
+            scratch: bsr_format.NONE_ID,
+        }
+    }
+    let p = bsr_convert.swizzle.pack_conv3x3_o4_from(data, o, ic)
+    PackedConv3x3 {
+        bytes: move p.bytes,
+        dims: p.dims,
+        layout: bsr_format.LAYOUT_CONV3X3_O4_HW_I4_4I4O,
+        opcode: bsr_format.OP_CONV3X3_DIRECT,
+        scratch: bsr_format.NONE_ID,
+    }
+}
+
+priv fn apply_norm(
+    mut m: bsr_convert.writer.ModelSpec,
+    norm: NormConfig,
+    def_in_mean: [f32; 3],
+    def_in_scale: f32,
+    def_out_mean: [f32; 3],
+    def_out_scale: f32,
+) {
+    m.in_mean = def_in_mean
+    m.in_scale = def_in_scale
+    m.out_mean = def_out_mean
+    m.out_scale = def_out_scale
+    if norm.has_in_mean { m.in_mean = norm.in_mean }
+    if norm.has_in_scale { m.in_scale = norm.in_scale }
+    if norm.has_out_mean { m.out_mean = norm.out_mean }
+    if norm.has_out_scale { m.out_scale = norm.out_scale }
+}
+
+// ---------------------------------------------------------------------------
+// Compact (SRVGGNetCompact)
+// ---------------------------------------------------------------------------
+
+priv fn insertion_sort_u64(mut v: Vec<u64>) {
+    let n = v.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = v[i]
+        let j = i
+        while j > 0u64 && key < v[j - 1u64] {
+            v[j] = v[j - 1u64]
+            j -= 1u64
+        }
+        v[j] = key
+        i += 1u64
+    }
+}
+
+priv fn compact_conv_indices(tensors: Vec<bsr_convert.common.Tensor>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < tensors.len() {
+        let name = tensors[i].name
+        if name.starts_with("body.") && name.ends_with(".weight") && tensors[i].rank == 4u64 {
+            // body.<idx>.weight
+            let rest_start: u64 = 5u64
+            let dot_rel: u64 = try { std.text.find(name[rest_start..name.len()], ".")? } catch { _ => 0xFFFF_FFFF_FFFF_FFFFu64 }
+            if dot_rel != 0xFFFF_FFFF_FFFF_FFFFu64 && dot_rel > 0u64 {
+                let seg = name[rest_start..rest_start + dot_rel]
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(seg)?) } catch { _ => Option.None }
+                match parsed {
+                    .Some(idx) => out.push(idx),
+                    .None => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+    insertion_sort_u64(mut out)
+    out
+}
+
+pub fn convert_compact(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    mode: u8,
+    metadata_json: [u8],
+    norm: NormConfig,
+) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let conv_indices = compact_conv_indices(tensors)
+    if conv_indices.len() < 2u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected at least 2 conv layers in SRVGGNetCompact (body.0 ... tail)"
+        }
+    }
+    // SRVGGNetCompact uses body.0 (conv), body.1 (PReLU), body.2 (conv), ...
+    // body.{2*nc+2} (tail conv): conv indices must be consecutive even indices.
+    let ci: u64 = 0u64
+    while ci < conv_indices.len() {
+        if conv_indices[ci] != ci * 2u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SRVGGNetCompact body conv indices must be consecutive even indices body.0, body.2, ...; got body.${conv_indices[ci]} at position ${ci}"
+            }
+        }
+        ci += 1u64
+    }
+    let first_ti = require_tensor(tensors, "body.0.weight")?
+    let last_idx = conv_indices[conv_indices.len() - 1u64]
+    let last_ti = require_tensor(tensors, "body.${last_idx}.weight")?
+    if tensors[first_ti].shape[1] != 3u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected SRVGGNetCompact first conv input_channels == 3, got ${tensors[first_ti].shape[1]}"
+        }
+    }
+    let nf = tensors[first_ti].shape[0]
+    validate_num_feat(nf, mode, "Compact")?
+    let out_ch = tensors[last_ti].shape[0]
+    if out_ch != 12u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected 2x model (tail out_channels == 12), got ${out_ch}"
+        }
+    }
+    if tensors[last_ti].shape[1] != nf {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected SRVGGNetCompact tail conv input_channels == num_feat (${nf}), got ${tensors[last_ti].shape[1]}"
+        }
+    }
+    // Validate all hidden convs share num_feat (body.0 is 3 -> num_feat; rest num_feat -> num_feat).
+    let hv: u64 = 0u64
+    while hv + 1u64 < conv_indices.len() {
+        let hij = conv_indices[hv]
+        let hti = require_tensor(tensors, "body.${hij}.weight")?
+        let h_out = tensors[hti].shape[0]
+        let h_in = tensors[hti].shape[1]
+        if h_out != nf {
+            fail bsr_convert.common.ConvertError {
+                message: "SRVGGNetCompact body.${hij}.weight out_channels=${h_out} does not match num_feat=${nf}"
+            }
+        }
+        if hv == 0u64 {
+            if h_in != 3u64 {
+                fail bsr_convert.common.ConvertError {
+                    message: "Expected SRVGGNetCompact first conv input_channels == 3, got ${h_in}"
+                }
+            }
+        } else if h_in != nf {
+            fail bsr_convert.common.ConvertError {
+                message: "SRVGGNetCompact body.${hij}.weight input_channels=${h_in} does not match num_feat=${nf}"
+            }
+        }
+        hv += 1u64
+    }
+
+    let flags: u16 = if mode == MODE_WINOGRAD { bsr_format.FLAG_HAS_WINOGRAD } else { 0u16 }
+    let halo_raw: u64 = if conv_indices.len() + 4u64 > 16u64 { conv_indices.len() + 4u64 } else { 16u64 }
+    let halo_px: u8 = if halo_raw > 255u64 { 255u8 } else { halo_raw.to_u8() }
+    let m = bsr_convert.writer.new_model(bsr_format.ARCH_COMPACT_V1, flags, halo_px)
+    apply_norm(mut m, norm, [0.0f32, 0.0f32, 0.0f32], 1.0f32, [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        0u16, 4u16, 1u8, bsr_format.DTYPE_RGBA8_UNORM,
+        bsr_format.SLOT_IS_INPUT | bsr_format.SLOT_RAW_INPUT_RGBA8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        1u16, 4u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+
+    let pre = bsr_convert.writer.new_op(bsr_format.OP_INPUT_PREPROCESS, 0u16, 1u16)
+    pre.in_c = 3u16
+    pre.out_c = 3u16
+    pre.in_c_pad = 4u16
+    pre.out_c_pad = 4u16
+    if norm.has_in_mean || norm.has_in_scale {
+        let norm_vals: [f32; 8] = [
+            m.in_mean[0], m.in_mean[1], m.in_mean[2], 0.0f32,
+            m.in_scale, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        pre.bias_tid = bsr_convert.writer.add_vec4_f32(mut m, norm_vals)
+    }
+    let _ = bsr_convert.writer.add_op(mut m, move pre)
+
+    let winograd_ws_slot: u16 = bsr_format.NONE_ID
+    if mode == MODE_WINOGRAD {
+        winograd_ws_slot = 2u16
+        let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+            2u16, nf.to_u16(), 1u8, bsr_format.DTYPE_F16, bsr_format.SLOT_WINOGRAD_WS, 4u8))
+    }
+
+    let prev_slot: u16 = 1u16
+    let next_slot_id: u16 = m.slots.len().to_u16()
+
+    let n_hidden = conv_indices.len() - 1u64
+    let h: u64 = 0u64
+    while h < n_hidden {
+        let body_idx = conv_indices[h]
+        let w_ti = require_tensor(tensors, "body.${body_idx}.weight")?
+        let b_ti = require_tensor(tensors, "body.${body_idx}.bias")?
+        let in_c = tensors[w_ti].shape[1]
+        let out_c = tensors[w_ti].shape[0]
+        if tensors[b_ti].data.len() != out_c {
+            fail bsr_convert.common.ConvertError {
+                message: "SRVGGNetCompact body.${body_idx}.bias has ${tensors[b_ti].data.len()} values, expected ${out_c}"
+            }
+        }
+
+        let pc = pack_conv3x3(tensors[w_ti].data.view_of(), out_c, in_c, mode, winograd_ws_slot)
+        let pc_dims = pc.dims
+        let pc_layout = pc.layout
+        let pc_opcode = pc.opcode
+        let pc_scratch = pc.scratch
+        let w_tid = bsr_convert.writer.add_tensor(mut m, move pc.bytes,
+            bsr_format.DTYPE_F16, pc_layout, pc_dims, 4u8)
+        let b_tid = bsr_convert.writer.add_vec4_f32(mut m, tensors[b_ti].data.view_of())
+
+        let aux_tid: u16 = bsr_format.NONE_ID
+        let act_kind: u8 = bsr_format.ACT_NONE
+        match opt_tensor(tensors, "body.${body_idx + 1u64}.weight") {
+            .Some(si) => {
+                let slope_len = tensors[si].data.len()
+                if slope_len == 1u64 {
+                    // Broadcast scalar slope to all out_c channels.
+                    let s0 = tensors[si].data[0u64]
+                    let broadcast: Vec<f32> = Vec.filled<f32>(out_c, s0)
+                    aux_tid = bsr_convert.writer.add_vec4_f32(mut m, broadcast.view_of())
+                } else if slope_len == out_c {
+                    // Per-channel slope [num_feat].
+                    aux_tid = bsr_convert.writer.add_vec4_f32(mut m, tensors[si].data.view_of())
+                } else {
+                    fail bsr_convert.common.ConvertError {
+                        message: "SRVGGNetCompact body.${body_idx + 1u64}.weight PReLU has ${slope_len} slopes; expected 1 (broadcast) or ${out_c} (per-channel)"
+                    }
+                }
+                act_kind = bsr_format.ACT_PRELU
+            }
+            .None => (),
+        }
+
+        let out_slot = next_slot_id
+        next_slot_id += 1u16
+        let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+            out_slot, pc_dims[0], 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+
+        let op = bsr_convert.writer.new_op(pc_opcode, prev_slot, out_slot)
+        op.act_kind = act_kind
+        op.weight_tid = w_tid
+        op.bias_tid = b_tid
+        op.aux_param_tid = aux_tid
+        op.scratch_slot = pc_scratch
+        op.in_c = in_c.to_u16()
+        op.out_c = out_c.to_u16()
+        op.in_c_pad = pc_dims[1]
+        op.out_c_pad = pc_dims[0]
+        let _ = bsr_convert.writer.add_op(mut m, move op)
+        prev_slot = out_slot
+        h += 1u64
+    }
+
+    // Tail Conv3x3(nf -> 12) + PixelShuffle(2x) + Nearest2x raw input skip
+    let last_body = conv_indices[conv_indices.len() - 1u64]
+    let tw_ti = require_tensor(tensors, "body.${last_body}.weight")?
+    let tb_ti = require_tensor(tensors, "body.${last_body}.bias")?
+    let tw_ic = tensors[tw_ti].shape[1]
+    let tail = bsr_convert.swizzle.pack_tail_from(
+        tensors[tw_ti].data.view_of(), tensors[tb_ti].data.view_of(), tw_ic)
+    let tail_dims = tail.dims
+    let tw_tid = bsr_convert.writer.add_tensor(mut m, move tail.weight,
+        bsr_format.DTYPE_F16, bsr_format.LAYOUT_TAIL_PIXSHUFFLE2X_RGBA, tail_dims, 4u8)
+    let tb_tid = bsr_convert.writer.add_tensor(mut m, move tail.bias,
+        bsr_format.DTYPE_F32, bsr_format.LAYOUT_VEC4_FP32, [16u16, 1u16, 1u16, 1u16], 1u8)
+
+    let out_slot = next_slot_id
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        out_slot, 4u16, 2u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_OUTPUT, 1u8))
+    let top = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT, prev_slot, out_slot)
+    top.act_kind = bsr_format.ACT_CLAMP_01
+    top.epilogue_flags = bsr_format.EPI_ADD_NEAREST2X_INPUT
+    top.in_slot1 = 0u16
+    top.weight_tid = tw_tid
+    top.bias_tid = tb_tid
+    top.in_c = tw_ic.to_u16()
+    top.out_c = 12u16
+    top.in_c_pad = tail_dims[1]
+    top.out_c_pad = 16u16
+    if norm.has_out_mean || norm.has_out_scale {
+        let denorm_vals: [f32; 8] = [
+            m.out_mean[0], m.out_mean[1], m.out_mean[2], 0.0f32,
+            m.out_scale, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        top.aux_param_tid = bsr_convert.writer.add_vec4_f32(mut m, denorm_vals)
+    }
+    let _ = bsr_convert.writer.add_op(mut m, move top)
+
+    let _ = bsr_convert.writer.assign_aliases_and_barriers(mut m)
+    bsr_convert.writer.build_model(m, metadata_json)?
+}
+
+// ---------------------------------------------------------------------------
+// SPAN
+// ---------------------------------------------------------------------------
+
+priv fn copy_f32(src: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Infers `(C_out, C_in)` of a SPAN conv block from either an unfolded Conv3XC
+/// (`{prefix}.sk.weight`) or an already-folded plain 3x3 Conv2d (`{prefix}.weight`).
+priv fn span_conv_shape(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    prefix: str,
+) -> (u64, u64) fails { bsr_convert.common.ConvertError } {
+    match opt_tensor(tensors, "${prefix}.sk.weight") {
+        .Some(sk_i) => {
+            let t = tensors[sk_i]
+            if t.rank != 4u64 || t.shape[2] != 1u64 || t.shape[3] != 1u64 {
+                fail bsr_convert.common.ConvertError {
+                    message: "SPAN Conv3XC `${prefix}.sk.weight` must have shape [C_out, C_in, 1, 1]"
+                }
+            }
+            (t.shape[0], t.shape[1])
+        }
+        .None => {
+            let w_i = require_tensor(tensors, "${prefix}.weight")?
+            let t = tensors[w_i]
+            if t.rank != 4u64 || t.shape[2] != 3u64 || t.shape[3] != 3u64 {
+                fail bsr_convert.common.ConvertError {
+                    message: "SPAN conv `${prefix}.weight` must be a plain 3x3 Conv2d weight [C_out, C_in, 3, 3] (or provide Conv3XC sk/conv.0..2)"
+                }
+            }
+            (t.shape[0], t.shape[1])
+        }
+    }
+}
+
+/// Folds a SPAN conv block into one 3x3 conv:
+/// - unfolded Conv3XC: `{prefix}.sk.{weight,bias}` + `{prefix}.conv.{0,1,2}.{weight,bias}`
+///   (also accepts `k0`/`k1`/`k2` aliases) folded in FP64;
+/// - already-folded plain 3x3 Conv2d: `{prefix}.weight` + `{prefix}.bias`.
+priv fn fold_block(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    prefix: str,
+) -> (bsr_convert.reparam.FoldedConv, u64, u64) fails { bsr_convert.common.ConvertError } {
+    let has_sk = opt_tensor(tensors, "${prefix}.sk.weight") is .Some(_)
+    if !has_sk {
+        let w_i = require_tensor(tensors, "${prefix}.weight")?
+        let b_i = require_tensor(tensors, "${prefix}.bias")?
+        let wt = tensors[w_i]
+        if wt.rank != 4u64 || wt.shape[2] != 3u64 || wt.shape[3] != 3u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN `${prefix}.weight` must be a plain 3x3 Conv2d weight [C_out, C_in, 3, 3] (or provide Conv3XC sk/conv.0..2)"
+            }
+        }
+        let c_out = wt.shape[0]
+        let c_in = wt.shape[1]
+        if wt.data.len() != c_out * c_in * 9u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN `${prefix}.weight` has ${wt.data.len()} values, expected ${c_out * c_in * 9u64}"
+            }
+        }
+        if tensors[b_i].data.len() != c_out {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN `${prefix}.bias` has ${tensors[b_i].data.len()} values, expected ${c_out}"
+            }
+        }
+        let plain = bsr_convert.reparam.FoldedConv {
+            weight: copy_f32(wt.data.view_of()),
+            bias: copy_f32(tensors[b_i].data.view_of()),
+        }
+        return (plain, c_out, c_in)
+    }
+
+    let sk_w = require_tensor(tensors, "${prefix}.sk.weight")?
+    let sk_b = require_tensor(tensors, "${prefix}.sk.bias")?
+    let has_conv = opt_tensor(tensors, "${prefix}.conv.0.weight") is .Some(_)
+    let has_k = opt_tensor(tensors, "${prefix}.k0.weight") is .Some(_)
+    let b0 = if has_conv {
+        "conv.0"
+    } else if has_k {
+        "k0"
+    } else {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN Conv3XC `${prefix}` has `${prefix}.sk.weight` but no branch weights (expected `${prefix}.conv.0.weight`/`.conv.1`/`.conv.2` or `${prefix}.k0.weight`/`.k1`/`.k2`)"
+        }
+    }
+    let b1 = if has_conv { "conv.1" } else { "k1" }
+    let b2 = if has_conv { "conv.2" } else { "k2" }
+    let c0_w = require_tensor(tensors, "${prefix}.${b0}.weight")?
+    let c0_b = require_tensor(tensors, "${prefix}.${b0}.bias")?
+    let c1_w = require_tensor(tensors, "${prefix}.${b1}.weight")?
+    let c1_b = require_tensor(tensors, "${prefix}.${b1}.bias")?
+    let c2_w = require_tensor(tensors, "${prefix}.${b2}.weight")?
+    let c2_b = require_tensor(tensors, "${prefix}.${b2}.bias")?
+    let sk_t = tensors[sk_w]
+    let c0_t = tensors[c0_w]
+    let c1_t = tensors[c1_w]
+    let c2_t = tensors[c2_w]
+    let c_out = sk_t.shape[0]
+    let c_in = sk_t.shape[1]
+    let c_mid0 = c0_t.shape[0]
+    let c_mid1 = c1_t.shape[0]
+    if sk_t.rank != 4u64 || sk_t.shape[2] != 1u64 || sk_t.shape[3] != 1u64 ||
+       c0_t.rank != 4u64 || c0_t.shape[1] != c_in || c0_t.shape[2] != 1u64 || c0_t.shape[3] != 1u64 ||
+       c1_t.rank != 4u64 || c1_t.shape[0] != c_mid1 || c1_t.shape[1] != c_mid0 ||
+       c1_t.shape[2] != 3u64 || c1_t.shape[3] != 3u64 ||
+       c2_t.rank != 4u64 || c2_t.shape[0] != c_out || c2_t.shape[1] != c_mid1 ||
+       c2_t.shape[2] != 1u64 || c2_t.shape[3] != 1u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN Conv3XC `${prefix}` has inconsistent branch shapes (sk ${c_out}x${c_in}, conv0 ${c0_t.shape[0]}x${c0_t.shape[1]}, conv1 ${c_mid1}x${c1_t.shape[1]}, conv2 ${c2_t.shape[0]}x${c2_t.shape[1]})"
+        }
+    }
+    if tensors[sk_b].data.len() != c_out || tensors[c0_b].data.len() != c_mid0 ||
+       tensors[c1_b].data.len() != c_mid1 || tensors[c2_b].data.len() != c_out {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN Conv3XC `${prefix}` has bias length mismatches (expected sk=${c_out}, conv0=${c_mid0}, conv1=${c_mid1}, conv2=${c_out})"
+        }
+    }
+    let folded = bsr_convert.reparam.fold_conv3xc(
+        tensors[sk_w].data.view_of(), tensors[sk_b].data.view_of(),
+        tensors[c0_w].data.view_of(), tensors[c0_b].data.view_of(),
+        tensors[c1_w].data.view_of(), tensors[c1_b].data.view_of(),
+        tensors[c2_w].data.view_of(), tensors[c2_b].data.view_of(),
+        c_out, c_in, c_mid0, c_mid1)
+    (folded, c_out, c_in)
+}
+
+priv fn span_block_ids(tensors: Vec<bsr_convert.common.Tensor>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < tensors.len() {
+        let name = tensors[i].name
+        if name.starts_with("block_") && name.contains(".c1_r.") {
+            let rest = name[6u64..name.len()]
+            let dot_rel: u64 = try { std.text.find(rest, ".")? } catch { _ => 0xFFFF_FFFF_FFFF_FFFFu64 }
+            if dot_rel != 0xFFFF_FFFF_FFFF_FFFFu64 && dot_rel > 0u64 {
+                let seg = rest[0u64..dot_rel]
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(seg)?) } catch { _ => Option.None }
+                match parsed {
+                    .Some(b) => {
+                        let seen = false
+                        let j: u64 = 0u64
+                        while j < out.len() {
+                            if out[j] == b { seen = true }
+                            j += 1u64
+                        }
+                        if !seen { out.push(b) }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+    insertion_sort_u64(mut out)
+    out
+}
+
+priv fn span_new_slot(
+    mut m: bsr_convert.writer.ModelSpec,
+    mut next_slot: u64,
+    channels: u64,
+) -> u16 {
+    let sid = next_slot
+    next_slot += 1u64
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        sid.to_u16(), channels.to_u16(), 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    sid.to_u16()
+}
+
+priv fn span_add_conv3x3(
+    mut m: bsr_convert.writer.ModelSpec,
+    mut next_slot: u64,
+    in_slot: u16,
+    w_data: [f32],
+    o: u64,
+    ic: u64,
+    b_data: [f32],
+    act_kind: u8,
+    epilogue: u8,
+    in_slot1: u16,
+    alpha: f32,
+    mode: u8,
+    wino_ws: u16,
+) -> u16 {
+    let pc = pack_conv3x3(w_data, o, ic, mode, wino_ws)
+    let pc_dims = pc.dims
+    let pc_layout = pc.layout
+    let pc_opcode = pc.opcode
+    let pc_scratch = pc.scratch
+    let w_tid = bsr_convert.writer.add_tensor(mut m, move pc.bytes,
+        bsr_format.DTYPE_F16, pc_layout, pc_dims, 4u8)
+    let b_tid = bsr_convert.writer.add_vec4_f32(mut m, b_data)
+    let out_slot = span_new_slot(mut m, mut next_slot, pc_dims[0].to_u64())
+    let op = bsr_convert.writer.new_op(pc_opcode, in_slot, out_slot)
+    op.act_kind = act_kind
+    op.epilogue_flags = epilogue
+    op.in_slot1 = in_slot1
+    op.weight_tid = w_tid
+    op.bias_tid = b_tid
+    op.scratch_slot = pc_scratch
+    op.in_c = ic.to_u16()
+    op.out_c = o.to_u16()
+    op.in_c_pad = pc_dims[1]
+    op.out_c_pad = pc_dims[0]
+    op.alpha = alpha
+    let _ = bsr_convert.writer.add_op(mut m, move op)
+    out_slot
+}
+
+priv fn span_add_conv1x1(
+    mut m: bsr_convert.writer.ModelSpec,
+    mut next_slot: u64,
+    in_slot: u16,
+    w_data: [f32],
+    o: u64,
+    ic: u64,
+    has_bias: bool,
+    b_data: [f32],
+    act_kind: u8,
+    out_slot_in: u16,
+    has_out_slot: bool,
+    accum: bool,
+    epilogue: u8,
+) -> u16 {
+    let packed = bsr_convert.swizzle.pack_conv1x1_from(w_data, o, ic)
+    let w_dims = packed.dims
+    let w_tid = bsr_convert.writer.add_tensor(mut m, move packed.bytes,
+        bsr_format.DTYPE_F16, bsr_format.LAYOUT_CONV1X1_O4_I4_4I4O, w_dims, 4u8)
+    let b_tid: u16 = bsr_format.NONE_ID
+    if has_bias {
+        b_tid = bsr_convert.writer.add_vec4_f32(mut m, b_data)
+    }
+    let out_slot: u16 = if has_out_slot {
+        out_slot_in
+    } else {
+        span_new_slot(mut m, mut next_slot, w_dims[0].to_u64())
+    }
+    let flags: u8 = if accum { epilogue | bsr_format.EPI_ACCUM_INTO_DST } else { epilogue }
+    let op = bsr_convert.writer.new_op(bsr_format.OP_CONV1X1, in_slot, out_slot)
+    op.act_kind = act_kind
+    op.epilogue_flags = flags
+    op.weight_tid = w_tid
+    op.bias_tid = b_tid
+    op.in_c = ic.to_u16()
+    op.out_c = o.to_u16()
+    op.in_c_pad = w_dims[1]
+    op.out_c_pad = w_dims[0]
+    let _ = bsr_convert.writer.add_op(mut m, move op)
+    out_slot
+}
+
+priv fn slice_conv1x1_channels(w_data: [f32], o: u64, total_ic: u64, part: u64, part_ic: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(o * part_ic)
+    let oc: u64 = 0u64
+    while oc < o {
+        let k: u64 = 0u64
+        while k < part_ic {
+            out.push(w_data[(oc * total_ic + part * part_ic + k) * 1u64])
+            k += 1u64
+        }
+        oc += 1u64
+    }
+    out
+}
+
+pub fn convert_span(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    mode: u8,
+    metadata_json: [u8],
+    norm: NormConfig,
+) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    // num_feat is inferred from conv_1 output channels (folded Conv3XC or plain 3x3).
+    let conv1_shape = span_conv_shape(tensors, "conv_1")?
+    let nf = conv1_shape.0
+    let conv1_in = conv1_shape.1
+    if conv1_in != 3u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected SPAN conv_1 input_channels == 3, got ${conv1_in}"
+        }
+    }
+    validate_num_feat(nf, mode, "SPAN")?
+
+    // num_blocks is inferred from consecutive block_1..block_N (N >= 2).
+    let blocks = span_block_ids(tensors)
+    if blocks.len() < 2u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN requires at least 2 blocks (block_1..block_N with N >= 2), found ${blocks.len()}"
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        if blocks[bi] != bi + 1u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "Unexpected SPAN blocks (expected consecutive block_1..block_N), found block_${blocks[bi]} at position ${bi}"
+            }
+        }
+        let bshape1 = span_conv_shape(tensors, "block_${blocks[bi]}.c1_r")?
+        let bshape2 = span_conv_shape(tensors, "block_${blocks[bi]}.c2_r")?
+        let bshape3 = span_conv_shape(tensors, "block_${blocks[bi]}.c3_r")?
+        if bshape1.0 != nf || bshape1.1 != nf || bshape2.0 != nf || bshape2.1 != nf ||
+           bshape3.0 != nf || bshape3.1 != nf {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN block_${blocks[bi]} channels do not match num_feat=${nf} (c1_r ${bshape1.0}x${bshape1.1}, c2_r ${bshape2.0}x${bshape2.1}, c3_r ${bshape3.0}x${bshape3.1})"
+            }
+        }
+        bi += 1u64
+    }
+    let conv2_shape = span_conv_shape(tensors, "conv_2")?
+    if conv2_shape.0 != nf || conv2_shape.1 != nf {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN conv_2 shape ${conv2_shape.0}x${conv2_shape.1} does not match num_feat=${nf}"
+        }
+    }
+
+    let up_w_idx = require_tensor(tensors, "upsampler.0.weight")?
+    let up_b_idx = require_tensor(tensors, "upsampler.0.bias")?
+    let up_out = tensors[up_w_idx].shape[0]
+    if up_out != 12u64 {
+        fail bsr_convert.common.ConvertError {
+            message: "Expected 2x model (upsampler out_channels == 12), got ${up_out}"
+        }
+    }
+    let up_ic = tensors[up_w_idx].shape[1]
+    if up_ic != nf {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN upsampler.0 expects ${up_ic} input channels but num_feat=${nf} (conv_cat output must match num_feat)"
+        }
+    }
+
+    // conv_cat skip taps are inferred from conv_cat input channels = taps * num_feat:
+    //   4 = [conv_1, conv_2(last block), block_1, last block c1_r after SiLU]  (standard SPAN)
+    //   3 = [conv_1, conv_2(last block), block_1]
+    //   2 = [conv_1, conv_2(last block)]  (lean fusion)
+    // If conv_cat is absent, conv_2 feeds upsampler.0 directly (up_ic must equal num_feat).
+    let has_cat_w = opt_tensor(tensors, "conv_cat.weight") is .Some(_)
+    let has_cat_b = opt_tensor(tensors, "conv_cat.bias") is .Some(_)
+    if has_cat_w != has_cat_b {
+        fail bsr_convert.common.ConvertError {
+            message: "SPAN conv_cat must have both weight and bias (or neither when upsampler.0 takes num_feat directly)"
+        }
+    }
+    let cat_taps: u64 = 0u64
+    if has_cat_w {
+        let cat_w_i = require_tensor(tensors, "conv_cat.weight")?
+        let cat_b_i = require_tensor(tensors, "conv_cat.bias")?
+        let cat_o = tensors[cat_w_i].shape[0]
+        let cat_i = tensors[cat_w_i].shape[1]
+        if tensors[cat_w_i].rank != 4u64 || tensors[cat_w_i].shape[2] != 1u64 || tensors[cat_w_i].shape[3] != 1u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN conv_cat.weight must have shape [num_feat, taps*num_feat, 1, 1]"
+            }
+        }
+        if cat_o != nf {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN conv_cat out_channels=${cat_o} does not match num_feat=${nf}"
+            }
+        }
+        if tensors[cat_b_i].data.len() != nf {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN conv_cat.bias has ${tensors[cat_b_i].data.len()} values, expected num_feat=${nf}"
+            }
+        }
+        if cat_i % nf != 0u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN conv_cat in_channels=${cat_i} is not a multiple of num_feat=${nf}"
+            }
+        }
+        cat_taps = cat_i / nf
+        if cat_taps < 2u64 || cat_taps > 4u64 {
+            fail bsr_convert.common.ConvertError {
+                message: "SPAN conv_cat has ${cat_taps} skip taps (in_channels=${cat_i}, num_feat=${nf}); supported tap counts are 2, 3 or 4"
+            }
+        }
+    }
+
+    let flags: u16 = bsr_format.FLAG_IN_NORM | bsr_format.FLAG_SPAN_REPARAM
+    if mode == MODE_WINOGRAD { flags |= bsr_format.FLAG_HAS_WINOGRAD }
+    // Receptive-field radius = 3*N (blocks) + conv_1 + conv_2 + upsampler = 3*N + 3;
+    // keep the historical 24 px for N = 6 (+3 margin).
+    let halo_raw = blocks.len() * 3u64 + 6u64
+    let halo_px: u8 = if halo_raw > 255u64 { 255u8 } else { halo_raw.to_u8() }
+    let m = bsr_convert.writer.new_model(bsr_format.ARCH_SPAN_V1, flags, halo_px)
+    apply_norm(mut m, norm,
+        [SPAN_RGB_MEAN_R, SPAN_RGB_MEAN_G, SPAN_RGB_MEAN_B], SPAN_IMG_RANGE,
+        [0.0f32, 0.0f32, 0.0f32], 1.0f32)
+
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        0u16, 4u16, 1u8, bsr_format.DTYPE_RGBA8_UNORM,
+        bsr_format.SLOT_IS_INPUT | bsr_format.SLOT_RAW_INPUT_RGBA8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        1u16, 4u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+
+    // Input normalization tensor read by 01_input_preprocess via pc.bias_ptr.
+    let norm_vals: [f32; 8] = [
+        m.in_mean[0], m.in_mean[1], m.in_mean[2], 0.0f32,
+        m.in_scale, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let norm_tid = bsr_convert.writer.add_vec4_f32(mut m, norm_vals)
+
+    let pre = bsr_convert.writer.new_op(bsr_format.OP_INPUT_PREPROCESS, 0u16, 1u16)
+    pre.bias_tid = norm_tid
+    pre.in_c = 3u16
+    pre.out_c = 3u16
+    pre.in_c_pad = 4u16
+    pre.out_c_pad = 4u16
+    let _ = bsr_convert.writer.add_op(mut m, move pre)
+
+    let next_slot: u64 = 2u64
+    let winograd_ws_slot: u16 = bsr_format.NONE_ID
+    if mode == MODE_WINOGRAD {
+        winograd_ws_slot = 2u16
+        let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+            2u16, nf.to_u16(), 1u8, bsr_format.DTYPE_F16, bsr_format.SLOT_WINOGRAD_WS, 4u8))
+        next_slot = 3u64
+    }
+
+    // conv_1: 3 -> num_feat folded Conv3XC (or plain 3x3), linear
+    let (f_conv1, o_conv1, i_conv1) = fold_block(tensors, "conv_1")?
+    let out_feature = span_add_conv3x3(mut m, mut next_slot, 1u16,
+        f_conv1.weight.view_of(), o_conv1, i_conv1, f_conv1.bias.view_of(),
+        bsr_format.ACT_NONE, 0u8, bsr_format.NONE_ID, 0.0f32, mode, winograd_ws_slot)
+
+    let cur: u16 = out_feature
+    let out_b1: u16 = bsr_format.NONE_ID
+    let out_last_c1_act: u16 = bsr_format.NONE_ID
+    let out_bn: u16 = bsr_format.NONE_ID
+
+    let bi2: u64 = 0u64
+    while bi2 < blocks.len() {
+        let blk = blocks[bi2]
+        let x_in = cur
+        let (f_c1, o1, i1) = fold_block(tensors, "block_${blk}.c1_r")?
+        let (f_c2, o2, i2) = fold_block(tensors, "block_${blk}.c2_r")?
+        let (f_c3, o3, i3) = fold_block(tensors, "block_${blk}.c3_r")?
+        // Standard SPAN SPAB: SiLU after c1_r and c2_r; the final block's activated c1_r
+        // output is the 4th conv_cat skip tap.
+        let out1_act = span_add_conv3x3(mut m, mut next_slot, x_in,
+            f_c1.weight.view_of(), o1, i1, f_c1.bias.view_of(),
+            bsr_format.ACT_SILU, 0u8, bsr_format.NONE_ID, 0.0f32, mode, winograd_ws_slot)
+        if blk == blocks[blocks.len() - 1u64] {
+            out_last_c1_act = out1_act
+        }
+        let out2_act = span_add_conv3x3(mut m, mut next_slot, out1_act,
+            f_c2.weight.view_of(), o2, i2, f_c2.bias.view_of(),
+            bsr_format.ACT_SILU, 0u8, bsr_format.NONE_ID, 0.0f32, mode, winograd_ws_slot)
+        let out_blk = span_add_conv3x3(mut m, mut next_slot, out2_act,
+            f_c3.weight.view_of(), o3, i3, f_c3.bias.view_of(),
+            bsr_format.ACT_NONE, bsr_format.EPI_SPAN_SYM_ATTN, x_in, -0.5f32, mode, winograd_ws_slot)
+        if blk == blocks[0u64] { out_b1 = out_blk }
+        if blk == blocks[blocks.len() - 1u64] { out_bn = out_blk }
+        cur = out_blk
+        bi2 += 1u64
+    }
+
+    // conv_2: num_feat -> num_feat folded Conv3XC (or plain 3x3), linear
+    let (f_conv2, o_conv2, i_conv2) = fold_block(tensors, "conv_2")?
+    let out_b6_c2 = span_add_conv3x3(mut m, mut next_slot, out_bn,
+        f_conv2.weight.view_of(), o_conv2, i_conv2, f_conv2.bias.view_of(),
+        bsr_format.ACT_NONE, 0u8, bsr_format.NONE_ID, 0.0f32, mode, winograd_ws_slot)
+
+    // conv_cat: 1x1 over the inferred skip-tap concat, split into one nf->nf partial
+    // 1x1 op per tap with ACCUM_INTO_DST (avoids materializing the full concat buffer).
+    let out_for_tail: u16 = out_b6_c2
+    if has_cat_w {
+        let cat_w_i = require_tensor(tensors, "conv_cat.weight")?
+        let cat_b_i = require_tensor(tensors, "conv_cat.bias")?
+        let total_ic = tensors[cat_w_i].shape[1]
+        let cat_inputs: Vec<u16> = Vec.new<u16>()
+        cat_inputs.push(out_feature)
+        cat_inputs.push(out_b6_c2)
+        if cat_taps >= 3u64 { cat_inputs.push(out_b1) }
+        if cat_taps == 4u64 { cat_inputs.push(out_last_c1_act) }
+        let out_cat = span_new_slot(mut m, mut next_slot, nf)
+        let ci: u64 = 0u64
+        while ci < cat_taps {
+            let slice = slice_conv1x1_channels(tensors[cat_w_i].data.view_of(), nf, total_ic, ci, nf)
+            let _ = span_add_conv1x1(mut m, mut next_slot, cat_inputs[ci],
+                slice.view_of(), nf, nf, ci == 0u64, tensors[cat_b_i].data.view_of(),
+                bsr_format.ACT_NONE, out_cat, true, ci > 0u64, 0u8)
+            ci += 1u64
+        }
+        out_for_tail = out_cat
+    }
+
+    // upsampler.0: Conv3x3(nf -> 12) + PixelShuffle(2x), no nearest-neighbor skip.
+    let tail = bsr_convert.swizzle.pack_tail_from(
+        tensors[up_w_idx].data.view_of(), tensors[up_b_idx].data.view_of(), up_ic)
+    let tail_dims = tail.dims
+    let tw_tid = bsr_convert.writer.add_tensor(mut m, move tail.weight,
+        bsr_format.DTYPE_F16, bsr_format.LAYOUT_TAIL_PIXSHUFFLE2X_RGBA, tail_dims, 4u8)
+    let tb_tid = bsr_convert.writer.add_tensor(mut m, move tail.bias,
+        bsr_format.DTYPE_F32, bsr_format.LAYOUT_VEC4_FP32, [16u16, 1u16, 1u16, 1u16], 1u8)
+    let out_slot = next_slot.to_u16()
+    next_slot += 1u64
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        out_slot, 4u16, 2u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_OUTPUT, 1u8))
+    let top = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT, out_for_tail, out_slot)
+    top.act_kind = bsr_format.ACT_CLAMP_01
+    top.epilogue_flags = 0u8
+    top.weight_tid = tw_tid
+    top.bias_tid = tb_tid
+    top.in_c = up_ic.to_u16()
+    top.out_c = 12u16
+    top.in_c_pad = tail_dims[1]
+    top.out_c_pad = 16u16
+    if norm.has_out_mean || norm.has_out_scale {
+        let denorm_vals: [f32; 8] = [
+            m.out_mean[0], m.out_mean[1], m.out_mean[2], 0.0f32,
+            m.out_scale, 0.0f32, 0.0f32, 0.0f32,
+        ]
+        top.aux_param_tid = bsr_convert.writer.add_vec4_f32(mut m, denorm_vals)
+    }
+    let _ = bsr_convert.writer.add_op(mut m, move top)
+
+    let _ = bsr_convert.writer.assign_aliases_and_barriers(mut m)
+    bsr_convert.writer.build_model(m, metadata_json)?
+}
+
+pub fn convert_model(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    arch: str,
+    mode: u8,
+    metadata_json: [u8],
+    norm: NormConfig,
+) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    if arch == "compact" {
+        return convert_compact(tensors, mode, metadata_json, norm)?
+    }
+    if arch == "span" {
+        return convert_span(tensors, mode, metadata_json, norm)?
+    }
+    fail bsr_convert.common.ConvertError { message: "unsupported architecture `${arch}`" }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic MIT/CC0 micro-net fixture (~36 KiB) for zero-model tests
+// ---------------------------------------------------------------------------
+
+/// Builds a tiny valid 2x `.bsr` v1 fixture: Compact-like 3->8->12 micro-net
+/// (identity + mild 3x3 sharpen, PReLU(0.125)) with no third-party weights.
+pub fn build_synthetic_model(metadata_json: [u8]) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let m = bsr_convert.writer.new_model(bsr_format.ARCH_COMPACT_V1, 0u16, 16u8)
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        0u16, 4u16, 1u8, bsr_format.DTYPE_RGBA8_UNORM,
+        bsr_format.SLOT_IS_INPUT | bsr_format.SLOT_RAW_INPUT_RGBA8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        1u16, 4u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        2u16, 8u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(
+        3u16, 4u16, 2u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_OUTPUT, 1u8))
+
+    let pre = bsr_convert.writer.new_op(bsr_format.OP_INPUT_PREPROCESS, 0u16, 1u16)
+    pre.in_c = 3u16
+    pre.out_c = 3u16
+    pre.in_c_pad = 4u16
+    pre.out_c_pad = 4u16
+    let _ = bsr_convert.writer.add_op(mut m, move pre)
+
+    // Hidden conv: 3 -> 8, 3x3. oc 0..2 = identity copy; oc 3..5 = 5-tap sharpen of
+    // their matching RGB channel; oc 6..7 = 0.25 * center copy of R/G.
+    let hidden_w: Vec<f32> = Vec.filled<f32>(8u64 * 3u64 * 9u64, 0.0f32)
+    let oc: u64 = 0u64
+    while oc < 8u64 {
+        let ic: u64 = 0u64
+        while ic < 3u64 {
+            if oc < 3u64 {
+                if oc == ic { hidden_w[(oc * 3u64 + ic) * 9u64 + 4u64] = 1.0f32 }
+            } else if oc < 6u64 {
+                if oc - 3u64 == ic {
+                    hidden_w[(oc * 3u64 + ic) * 9u64 + 4u64] = 0.75f32
+                    hidden_w[(oc * 3u64 + ic) * 9u64 + 1u64] = -0.125f32
+                    hidden_w[(oc * 3u64 + ic) * 9u64 + 3u64] = -0.125f32
+                    hidden_w[(oc * 3u64 + ic) * 9u64 + 5u64] = -0.125f32
+                    hidden_w[(oc * 3u64 + ic) * 9u64 + 7u64] = -0.125f32
+                }
+            } else {
+                if oc - 6u64 == ic { hidden_w[(oc * 3u64 + ic) * 9u64 + 4u64] = 0.25f32 }
+            }
+            ic += 1u64
+        }
+        oc += 1u64
+    }
+    let hidden_bias: Vec<f32> = Vec.filled<f32>(8u64, 0.0f32)
+    let prelu: Vec<f32> = Vec.filled<f32>(8u64, 0.125f32)
+
+    let pw = bsr_convert.swizzle.pack_conv3x3_o4_from(hidden_w.view_of(), 8u64, 3u64)
+    let pc_dims = pw.dims
+    let w_tid = bsr_convert.writer.add_tensor(mut m, move pw.bytes,
+        bsr_format.DTYPE_F16, bsr_format.LAYOUT_CONV3X3_O4_HW_I4_4I4O, pc_dims, 4u8)
+    let b_tid = bsr_convert.writer.add_vec4_f32(mut m, hidden_bias.view_of())
+    let a_tid = bsr_convert.writer.add_vec4_f32(mut m, prelu.view_of())
+    let op = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_DIRECT, 1u16, 2u16)
+    op.act_kind = bsr_format.ACT_PRELU
+    op.weight_tid = w_tid
+    op.bias_tid = b_tid
+    op.aux_param_tid = a_tid
+    op.in_c = 3u16
+    op.out_c = 8u16
+    op.in_c_pad = 4u16
+    op.out_c_pad = 8u16
+    let _ = bsr_convert.writer.add_op(mut m, move op)
+
+    // Tail 8 -> 12: each RGB output channel copies its hidden RGB channel at the center
+    // tap and adds 0.0625 of the sharpen channel.
+    let tail_w: Vec<f32> = Vec.filled<f32>(12u64 * 8u64 * 9u64, 0.0f32)
+    let src_c: u64 = 0u64
+    while src_c < 12u64 {
+        let rgb = src_c % 4u64
+        if rgb < 3u64 {
+            tail_w[(src_c * 8u64 + rgb) * 9u64 + 4u64] = 0.0f32
+            tail_w[(src_c * 8u64 + 3u64 + rgb) * 9u64 + 4u64] = 0.125f32
+        }
+        src_c += 1u64
+    }
+    let tail_bias: Vec<f32> = Vec.filled<f32>(12u64, 0.0f32)
+    let tail = bsr_convert.swizzle.pack_tail_from(tail_w.view_of(), tail_bias.view_of(), 8u64)
+    let tail_dims = tail.dims
+    let tw_tid = bsr_convert.writer.add_tensor(mut m, move tail.weight,
+        bsr_format.DTYPE_F16, bsr_format.LAYOUT_TAIL_PIXSHUFFLE2X_RGBA, tail_dims, 4u8)
+    let tb_tid = bsr_convert.writer.add_tensor(mut m, move tail.bias,
+        bsr_format.DTYPE_F32, bsr_format.LAYOUT_VEC4_FP32, [16u16, 1u16, 1u16, 1u16], 1u8)
+    let top = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT, 2u16, 3u16)
+    top.act_kind = bsr_format.ACT_CLAMP_01
+    top.epilogue_flags = bsr_format.EPI_ADD_NEAREST2X_INPUT
+    top.in_slot1 = 0u16
+    top.weight_tid = tw_tid
+    top.bias_tid = tb_tid
+    top.in_c = 8u16
+    top.out_c = 12u16
+    top.in_c_pad = 8u16
+    top.out_c_pad = 16u16
+    let _ = bsr_convert.writer.add_op(mut m, move top)
+
+    let _ = bsr_convert.writer.assign_aliases_and_barriers(mut m)
+    bsr_convert.writer.build_model(m, metadata_json)?
+}

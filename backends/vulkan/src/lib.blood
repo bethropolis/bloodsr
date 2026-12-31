@@ -1,0 +1,839 @@
+namespace bsr_vulkan
+
+// High-level Vulkan compute engine for `.bsr` v1 models.
+// Consumes backend-neutral `bsr_plan.DispatchSchedule` plans (op list, slot byte offsets,
+// arena allocation, tile rectangles) and maps them onto Vulkan pipelines/dispatches.
+
+@derive(Show)
+pub enum EngineError {
+    CtxCreate,
+    ParseFailed,
+    WeightBuffer,
+    WeightWrite,
+    PipelineCreate,
+    ArenaBuffer,
+    InputWrite,
+    Submit,
+    OutputRead,
+    BadShape,
+    Compute,
+    PlanFailed,
+    BudgetExceeded,
+    UnsupportedPrecision,
+    UnsupportedFeatures,
+}
+
+@derive(Copy)
+struct PipeEntry {
+    shader_id: u8,
+    in_c4: u32,
+    out_c4: u32,
+    act_kind: u32,
+    epilogue_flags: u32,
+    alpha_bits: u32,
+    pipe: bsr_vk_ffi.Pipeline,
+}
+
+@derive(Copy)
+struct OpPipes {
+    p0: bsr_vk_ffi.Pipeline,
+    p1: bsr_vk_ffi.Pipeline,
+    p2: bsr_vk_ffi.Pipeline,
+}
+
+pub struct Engine {
+    ctx: bsr_vk_ffi.Context,
+    caps: bsr_vk_ffi.DeviceCaps,
+    model: bsr_format.BsrModel,
+    weight_buf: bsr_vk_ffi.Buffer,
+    weight_bda: u64,
+    extmem_active: bool,
+    entries: Vec<PipeEntry>,
+    op_pipes: Vec<OpPipes>,
+    arena_bufs: Vec<bsr_vk_ffi.Buffer>,
+    arena_bda_base: u64,
+    arena_total_bytes: u64,
+    arena_w: u64,
+    arena_h: u64,
+    winograd_ws_bytes: u64,
+    timing_supported: bool,
+    kernel_pref: bsr_plan.KernelPref,
+    precision: bsr_plan.Precision,
+    tile_size: u32,
+    vram_budget_bytes: u64,
+    zero_copy_weights: bool,
+    alpha_policy: bsr_plan.AlphaPolicy,
+}
+
+@derive(Copy)
+pub struct EngineStats {
+    pub weight_slab_bytes: u64,
+    pub activation_arena_bytes: u64,
+    pub winograd_workspace_bytes: u64,
+    pub total_vram_bytes: u64,
+    pub has_timestamps: u8,
+    pub external_memory_host: u8,
+    pub extmem_active: u8,
+    pub extmem_mmap: u8,
+    pub external_mem_alignment: u32,
+    pub num_phys_buffers: u16,
+    pub num_pipelines: u64,
+}
+
+pub struct RunResult {
+    pub rgba: Vec<u8>,
+    pub gpu_ns: u64,
+    pub per_op_ns: Vec<u64>,
+}
+
+pub struct RunTiming {
+    pub gpu_ns: u64,
+    pub per_op_ns: Vec<u64>,
+}
+
+priv fn spec_of(op: bsr_format.OpDesc) -> bsr_vk_ffi.SpecConstants {
+    bsr_vk_ffi.SpecConstants {
+        in_c4: op.in_c_pad.to_u32() / 4u32,
+        out_c4: op.out_c_pad.to_u32() / 4u32,
+        act_kind: op.act_kind.to_u32(),
+        epilogue_flags: op.epilogue_flags.to_u32(),
+        alpha_bits: std.f32.to_bits(op.alpha),
+    }
+}
+
+priv fn shader_id_of(kind: bsr_plan.ShaderKind) -> u8 {
+    if kind is .InputPreprocess { return 1u8 }
+    if kind is .Conv3x3O4 { return 2u8 }
+    if kind is .Conv3x3O4Shared { return 3u8 }
+    if kind is .Conv3x3O8 { return 4u8 }
+    if kind is .Conv1x1 { return 5u8 }
+    if kind is .TailPixShuffle2x { return 6u8 }
+    if kind is .WinogradInput { return 7u8 }
+    if kind is .WinogradGemm { return 8u8 }
+    9u8
+}
+
+// shader_id:
+// 1=input, 2=conv3x3_o4, 3=conv3x3_o4_shared, 4=conv3x3_o8, 5=conv1x1,
+// 6=tail_pixshuffle, 7=wino_input, 8=wino_gemm, 9=wino_output
+priv fn create_pipeline_for_shader(
+    ctx: bsr_vk_ffi.Context,
+    shader_id: u8,
+    spec: bsr_vk_ffi.SpecConstants,
+) -> Option<bsr_vk_ffi.Pipeline> needs { bsr_vk_ffi.VkSys } {
+    if shader_id == 1u8 {
+        let words = shaders.SPV_01_INPUT_PREPROCESS
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 2u8 {
+        let words = shaders.SPV_02_CONV3X3_DIRECT
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 3u8 {
+        let words = shaders.SPV_02_CONV3X3_O4_SHARED
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 4u8 {
+        let words = shaders.SPV_02_CONV3X3_O8
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 5u8 {
+        let words = shaders.SPV_03_CONV1X1
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 6u8 {
+        let words = shaders.SPV_04_CONV3X3_PIXSHUFFLE2X_OUT
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 7u8 {
+        let words = shaders.SPV_05_WINOGRAD_INPUT_TRANSFORM
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 8u8 {
+        let words = shaders.SPV_06_WINOGRAD_GEMM
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else if shader_id == 9u8 {
+        let words = shaders.SPV_07_WINOGRAD_OUTPUT_TRANSFORM
+        bsr_vk_ffi.pipeline_create(ctx, words, spec)
+    } else {
+        Option.None
+    }
+}
+
+priv fn find_pipe_entry(entries: [PipeEntry], shader_id: u8, op: bsr_format.OpDesc) -> Option<u64> {
+    let in_c4 = op.in_c_pad.to_u32() / 4u32
+    let out_c4 = op.out_c_pad.to_u32() / 4u32
+    let act = op.act_kind.to_u32()
+    let epi = op.epilogue_flags.to_u32()
+    let ab = std.f32.to_bits(op.alpha)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.shader_id == shader_id && e.in_c4 == in_c4 && e.out_c4 == out_c4 &&
+           e.act_kind == act && e.epilogue_flags == epi && e.alpha_bits == ab {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn ensure_pipeline(
+    ctx: bsr_vk_ffi.Context,
+    mut entries: Vec<PipeEntry>,
+    shader_id: u8,
+    op: bsr_format.OpDesc,
+) -> Option<bsr_vk_ffi.Pipeline> needs { bsr_vk_ffi.VkSys } {
+    let found = find_pipe_entry(entries.view_of(), shader_id, op)
+    if found is .Some(idx) {
+        return Option.Some(entries[idx].pipe)
+    }
+    let made = create_pipeline_for_shader(ctx, shader_id, spec_of(op))
+    let .Some(p) = made else { return Option.None }
+    entries.push(PipeEntry {
+        shader_id: shader_id,
+        in_c4: op.in_c_pad.to_u32() / 4u32,
+        out_c4: op.out_c_pad.to_u32() / 4u32,
+        act_kind: op.act_kind.to_u32(),
+        epilogue_flags: op.epilogue_flags.to_u32(),
+        alpha_bits: std.f32.to_bits(op.alpha),
+        pipe: p,
+    })
+    Option.Some(p)
+}
+
+priv fn destroy_pipes(ctx: bsr_vk_ffi.Context, entries: Vec<PipeEntry>) needs { bsr_vk_ffi.VkSys } {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        bsr_vk_ffi.pipeline_destroy(ctx, entries[i].pipe)
+        i += 1u64
+    }
+}
+
+priv fn destroy_bufs(ctx: bsr_vk_ffi.Context, bufs: Vec<bsr_vk_ffi.Buffer>) needs { bsr_vk_ffi.VkSys } {
+    let i: u64 = 0u64
+    while i < bufs.len() {
+        bsr_vk_ffi.buffer_destroy(ctx, bufs[i])
+        i += 1u64
+    }
+}
+
+priv fn max_winograd_ws_bytes(model: bsr_format.BsrModel, width: u64, height: u64) -> u64 {
+    let best: u64 = 0u64
+    for s in model.slots {
+        if (s.flags & bsr_format.SLOT_WINOGRAD_WS) != 0u8 {
+            let sz = bsr_format.slot_byte_size(s, width, height)
+            if sz > best { best = sz }
+        }
+    }
+    best
+}
+
+priv fn pointer_of(offset: u64, base: u64) -> u64 {
+    if offset == bsr_plan.NULL_OFFSET { 0u64 } else { base + offset }
+}
+
+// ---------------------------------------------------------------------------
+// Engine lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn clone_model(m: bsr_format.BsrModel) -> bsr_format.BsrModel {
+    let slots: Vec<bsr_format.SlotDesc> = Vec.with_capacity<bsr_format.SlotDesc>(m.slots.len())
+    for s in m.slots { slots.push(s) }
+    let tensors: Vec<bsr_format.TensorDesc> = Vec.with_capacity<bsr_format.TensorDesc>(m.tensors.len())
+    for t in m.tensors { tensors.push(t) }
+    let ops: Vec<bsr_format.OpDesc> = Vec.with_capacity<bsr_format.OpDesc>(m.ops.len())
+    for o in m.ops { ops.push(o) }
+    bsr_format.BsrModel { header: m.header, slots: slots, tensors: tensors, ops: ops }
+}
+
+pub fn create_engine_with_config(
+    blob: [u8],
+    model_path: str,
+    config: bsr_plan.BloodsrConfig,
+    cache_in: [u8],
+) -> Option<Engine> needs { bsr_vk_ffi.VkSys } fails { EngineError } {
+    let parsed: Option<bsr_format.BsrModel> = try {
+        let m = bsr_format.parse_model(blob)?
+        Option.Some(m)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(model) = parsed else { fail .ParseFailed }
+    create_engine_from_parsed(model, blob, model_path, config, cache_in)?
+}
+
+/// Creates a Vulkan engine from an already parsed/CRC-verified model (single parse per load).
+pub fn create_engine_from_parsed(
+    parsed_model: bsr_format.BsrModel,
+    blob: [u8],
+    model_path: str,
+    config: bsr_plan.BloodsrConfig,
+    cache_in: [u8],
+) -> Option<Engine> needs { bsr_vk_ffi.VkSys } fails { EngineError } {
+    if !(config.precision is .F16) { fail .UnsupportedPrecision }
+    let model = clone_model(parsed_model)
+
+    let created = bsr_vk_ffi.create(false)
+    let .Some(pair) = created else { fail .CtxCreate }
+    let (ctx, caps) = pair
+
+    // Enforce the model's BsrHeader.required_features bitmask before touching GPU memory.
+    let req = model.header.required_features
+    let missing_features =
+        (((req & bsr_format.FEATURE_FP16_STORAGE) != 0u32) && caps.has_fp16_storage == 0u8) ||
+        (((req & bsr_format.FEATURE_FP16_ARITH) != 0u32) && caps.has_fp16_arith == 0u8) ||
+        (((req & bsr_format.FEATURE_BDA) != 0u32) && caps.has_bda == 0u8) ||
+        (((req & bsr_format.FEATURE_SYNC2) != 0u32) && caps.has_sync2 == 0u8)
+    if missing_features {
+        bsr_vk_ffi.destroy(ctx)
+        fail .UnsupportedFeatures
+    }
+
+    if cache_in.len() > 0u64 {
+        let _ = bsr_vk_ffi.pipeline_cache_load(ctx, cache_in)
+    }
+
+    let wsize = model.header.weight_slab_size
+    let woff = model.header.weight_slab_offset
+    if woff > blob.len() || wsize > blob.len() - woff {
+        destroy_bufs(ctx, Vec.new<bsr_vk_ffi.Buffer>())
+        bsr_vk_ffi.destroy(ctx)
+        fail .BadShape
+    }
+
+    let ext_supported = caps.has_external_mem_host != 0u8
+    let use_extmem = config.zero_copy_weights
+    let mut_extmem_active = false
+    let wbuf_opt: Option<bsr_vk_ffi.Buffer> = if use_extmem && ext_supported && model_path.len() > 0u64 {
+        let pb = std.bytes.of_str(model_path)
+        let imported = bsr_vk_ffi.buffer_import_file(ctx, pb.view_of(), woff, wsize)
+        if imported is .Some(b) {
+            mut_extmem_active = true
+            Option.Some(b)
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+
+    let wbuf = match wbuf_opt {
+        .Some(b) => b,
+        .None => {
+            let fallback = bsr_vk_ffi.buffer_create(ctx, wsize, true)
+            let .Some(wb) = fallback else { bsr_vk_ffi.destroy(ctx); fail .WeightBuffer }
+            let wrc = bsr_vk_ffi.buffer_write(ctx, wb, 0u64, blob[woff..woff + wsize])
+            if wrc != bsr_vk_ffi.BSR_VK_OK {
+                bsr_vk_ffi.buffer_destroy(ctx, wb)
+                bsr_vk_ffi.destroy(ctx)
+                fail .WeightWrite
+            }
+            wb
+        }
+    }
+    let weight_bda = bsr_vk_ffi.buffer_bda(wbuf)
+
+    let entries: Vec<PipeEntry> = Vec.new<PipeEntry>()
+    let op_pipes: Vec<OpPipes> = Vec.with_capacity<OpPipes>(model.ops.len())
+    let op_i: u64 = 0u64
+    while op_i < model.ops.len() {
+        let op = model.ops[op_i]
+        if op.opcode == bsr_format.OP_CONV3X3_WINOGRAD_F2X2 {
+            let p0 = ensure_pipeline(ctx, mut entries, 7u8, op)
+            if p0 is .None {
+                destroy_pipes(ctx, entries)
+                bsr_vk_ffi.buffer_destroy(ctx, wbuf)
+                bsr_vk_ffi.destroy(ctx)
+                fail .PipelineCreate
+            }
+            let .Some(p0v) = p0 else { fail .PipelineCreate }
+            let p1 = ensure_pipeline(ctx, mut entries, 8u8, op)
+            if p1 is .None {
+                destroy_pipes(ctx, entries)
+                bsr_vk_ffi.buffer_destroy(ctx, wbuf)
+                bsr_vk_ffi.destroy(ctx)
+                fail .PipelineCreate
+            }
+            let .Some(p1v) = p1 else { fail .PipelineCreate }
+            let p2 = ensure_pipeline(ctx, mut entries, 9u8, op)
+            if p2 is .None {
+                destroy_pipes(ctx, entries)
+                bsr_vk_ffi.buffer_destroy(ctx, wbuf)
+                bsr_vk_ffi.destroy(ctx)
+                fail .PipelineCreate
+            }
+            let .Some(p2v) = p2 else { fail .PipelineCreate }
+            op_pipes.push(OpPipes { p0: p0v, p1: p1v, p2: p2v })
+        } else {
+            let kind = bsr_plan.resolve_op_shader(model, op_i, config.kernel_pref)
+            let sid = shader_id_of(kind)
+            let p = ensure_pipeline(ctx, mut entries, sid, op)
+            if p is .None {
+                destroy_pipes(ctx, entries)
+                bsr_vk_ffi.buffer_destroy(ctx, wbuf)
+                bsr_vk_ffi.destroy(ctx)
+                fail .PipelineCreate
+            }
+            let .Some(pv) = p else { fail .PipelineCreate }
+            op_pipes.push(OpPipes { p0: pv, p1: pv, p2: pv })
+        }
+        op_i += 1u64
+    }
+
+    let arena_bufs: Vec<bsr_vk_ffi.Buffer> = Vec.new<bsr_vk_ffi.Buffer>()
+    let timing = bsr_vk_ffi.has_timestamps(ctx)
+    let eng = Engine {
+        ctx: ctx,
+        caps: caps,
+        model: model,
+        weight_buf: wbuf,
+        weight_bda: weight_bda,
+        extmem_active: mut_extmem_active,
+        entries: entries,
+        op_pipes: op_pipes,
+        arena_bufs: arena_bufs,
+        arena_bda_base: 0u64,
+        arena_total_bytes: 0u64,
+        arena_w: 0u64,
+        arena_h: 0u64,
+        winograd_ws_bytes: 0u64,
+        timing_supported: timing,
+        kernel_pref: config.kernel_pref,
+        precision: config.precision,
+        tile_size: config.tile_size,
+        vram_budget_bytes: config.vram_budget_bytes,
+        zero_copy_weights: config.zero_copy_weights,
+        alpha_policy: config.alpha_policy,
+    }
+    Option.Some(eng)
+}
+
+/// Backwards-compatible constructor used by the existing benchmark CLI.
+pub fn create_engine(
+    blob: [u8],
+    model_path: str,
+    direct_variant: u8,
+    cache_in: [u8],
+    use_extmem: bool,
+) -> Option<Engine> needs { bsr_vk_ffi.VkSys } fails { EngineError } {
+    let cfg = bsr_plan.BloodsrConfig {
+        backend: .Vulkan,
+        kernel_pref: if direct_variant == 1u8 { .O4Shared } else { .Auto },
+        precision: .F16,
+        zero_copy_weights: use_extmem,
+    }
+    create_engine_with_config(blob, model_path, cfg, cache_in)?
+}
+
+pub fn destroy_engine(move e: Engine) needs { bsr_vk_ffi.VkSys } {
+    destroy_bufs(e.ctx, e.arena_bufs)
+    destroy_pipes(e.ctx, e.entries)
+    bsr_vk_ffi.buffer_destroy(e.ctx, e.weight_buf)
+    bsr_vk_ffi.destroy(e.ctx)
+}
+
+pub fn engine_stats(e: Engine) -> EngineStats needs { bsr_vk_ffi.VkSys } {
+    let wbytes = e.model.header.weight_slab_size
+    EngineStats {
+        weight_slab_bytes: wbytes,
+        activation_arena_bytes: e.arena_total_bytes,
+        winograd_workspace_bytes: e.winograd_ws_bytes,
+        total_vram_bytes: wbytes + e.arena_total_bytes,
+        has_timestamps: if e.timing_supported { 1u8 } else { 0u8 },
+        external_memory_host: e.caps.has_external_mem_host,
+        extmem_active: if e.extmem_active { 1u8 } else { 0u8 },
+        extmem_mmap: if e.extmem_active && bsr_vk_ffi.buffer_is_mmap(e.weight_buf) { 1u8 } else { 0u8 },
+        external_mem_alignment: bsr_vk_ffi.external_mem_alignment(e.ctx),
+        num_phys_buffers: e.model.header.num_phys_buffers,
+        num_pipelines: e.entries.len(),
+    }
+}
+
+pub fn save_pipeline_cache(e: Engine) -> Vec<u8> needs { bsr_vk_ffi.VkSys } {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let needed: u32 = 0u32
+    let _r0 = bsr_vk_ffi.pipeline_cache_save(e.ctx, mut empty, mut needed)
+    let out: Vec<u8> = Vec.new<u8>()
+    if needed == 0u32 { return out }
+    let cap: u64 = needed.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let sz: u32 = needed
+    let rc = bsr_vk_ffi.pipeline_cache_save(e.ctx, mut buf, mut sz)
+    if rc != bsr_vk_ffi.BSR_VK_OK { return out }
+    let final_len = sz.to_u64()
+    let result: Vec<u8> = Vec.with_capacity<u8>(final_len)
+    let i: u64 = 0u64
+    while i < final_len {
+        result.push(buf[i])
+        i += 1u64
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Schedule execution on reusable Engine arena
+// ---------------------------------------------------------------------------
+
+pub fn run_engine_with_config(
+    mut e: Engine,
+    rgb: [u8],
+    width: u32,
+    height: u32,
+    capture_timing: bool,
+    progress: Option<fn(bsr_plan.ProgressEvent)>,
+) -> RunResult needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    let tile_override = e.tile_size
+    let scale = e.model.header.scale.to_u64()
+    let out_w = width.to_u64() * scale
+    let out_h = height.to_u64() * scale
+    let out: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+    let timing = run_engine_into_impl(mut e, rgb, width, height, tile_override, capture_timing, progress, false, mut out)?
+    RunResult { rgba: out, gpu_ns: timing.gpu_ns, per_op_ns: timing.per_op_ns }
+}
+
+/// RGBA8-native entry point: uploads caller RGBA8 tiles directly (input preprocess zeroes .a).
+pub fn run_engine_rgba8_with_config(
+    mut e: Engine,
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    capture_timing: bool,
+    progress: Option<fn(bsr_plan.ProgressEvent)>,
+) -> RunResult needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    let tile_override = e.tile_size
+    let scale = e.model.header.scale.to_u64()
+    let out_w = width.to_u64() * scale
+    let out_h = height.to_u64() * scale
+    let out: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+    let timing = run_engine_into_impl(mut e, rgba, width, height, tile_override, capture_timing, progress, true, mut out)?
+    RunResult { rgba: out, gpu_ns: timing.gpu_ns, per_op_ns: timing.per_op_ns }
+}
+
+/// RGBA8-native entry point that writes the 2x output straight into the caller's buffer
+/// (no intermediate out_rgba allocation and no extra full-image copy).
+pub fn run_engine_rgba8_into(
+    mut e: Engine,
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    mut out: [u8],
+    capture_timing: bool,
+    progress: Option<fn(bsr_plan.ProgressEvent)>,
+) -> RunTiming needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    let tile_override = e.tile_size
+    run_engine_into_impl(mut e, rgba, width, height, tile_override, capture_timing, progress, true, mut out)?
+}
+
+/// Legacy runner: `max_tile_px` argument overrides the configured tile size (0 = full frame).
+pub fn run_engine(
+    mut e: Engine,
+    rgb: [u8],
+    width: u32,
+    height: u32,
+    max_tile_px: u32,
+    capture_timing: bool,
+) -> RunResult needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    let scale = e.model.header.scale.to_u64()
+    let out_w = width.to_u64() * scale
+    let out_h = height.to_u64() * scale
+    let out: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+    let timing = run_engine_into_impl(mut e, rgb, width, height, max_tile_px, capture_timing, Option.None, false, mut out)?
+    RunResult { rgba: out, gpu_ns: timing.gpu_ns, per_op_ns: timing.per_op_ns }
+}
+
+priv fn emit_progress_native(
+    progress: Option<fn(bsr_plan.ProgressEvent)>,
+    ev: bsr_plan.ProgressEvent,
+) needs { bsr_vk_ffi.CabiSys } {
+    bsr_vk_ffi.cabi_emit_progress(ev.stage, ev.done, ev.total, ev.tile_index, ev.op_index, ev.op_total)
+    if progress is .Some(cb) {
+        cb(ev)
+    }
+}
+
+priv fn run_engine_into_impl(
+    mut e: Engine,
+    rgb: [u8],
+    width: u32,
+    height: u32,
+    tile_px: u32,
+    capture_timing: bool,
+    progress: Option<fn(bsr_plan.ProgressEvent)>,
+    input_is_rgba: bool,
+    mut out: [u8],
+) -> RunTiming needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    if width == 0u32 || height == 0u32 { fail .BadShape }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let required_in: u64 = if input_is_rgba { w64 * h64 * 4u64 } else { w64 * h64 * 3u64 }
+    if rgb.len() < required_in { fail .BadShape }
+    let scale = e.model.header.scale.to_u64()
+    if scale == 0u64 { fail .BadShape }
+    let out_w = w64 * scale
+    let out_h = h64 * scale
+    if out.len() < out_w * out_h * 4u64 { fail .BadShape }
+
+    emit_progress_native(progress, bsr_plan.ProgressEvent {
+        stage: bsr_plan.PROGRESS_PLAN, done: 0u32, total: 1u32,
+        tile_index: 0u32, op_index: 0u32, op_total: e.model.ops.len().to_u32(),
+    })
+
+    let cfg = bsr_plan.BloodsrConfig {
+        backend: .Vulkan,
+        kernel_pref: e.kernel_pref,
+        precision: e.precision,
+        tile_size: tile_px,
+        vram_budget_bytes: e.vram_budget_bytes,
+        zero_copy_weights: e.zero_copy_weights,
+        alpha_policy: e.alpha_policy,
+        progress: Option.None,
+    }
+    let plan_opt: Option<bsr_plan.DispatchSchedule> = try {
+        Option.Some(bsr_plan.plan_dispatch(e.model, cfg, width, height)?)
+    } catch {
+        err => {
+            if err is .BudgetExceeded { fail .BudgetExceeded }
+            fail .PlanFailed
+        }
+    }
+    let .Some(schedule) = plan_opt else { fail .PlanFailed }
+
+    emit_progress_native(progress, bsr_plan.ProgressEvent {
+        stage: bsr_plan.PROGRESS_PLAN, done: 1u32, total: 1u32,
+        tile_index: 0u32, op_index: 0u32, op_total: e.model.ops.len().to_u32(),
+    })
+
+    let need_w = schedule.tile_max_w.to_u64()
+    let need_h = schedule.tile_max_h.to_u64()
+    let alloc_size = if schedule.arena_total_bytes == 0u64 { 256u64 } else { schedule.arena_total_bytes }
+
+    if !(e.arena_w == need_w && e.arena_h == need_h && e.arena_bufs.len() == 1u64 &&
+         e.arena_total_bytes == alloc_size) {
+        if e.arena_bufs.len() > 0u64 {
+            let old = e.arena_bufs
+            destroy_bufs(e.ctx, old)
+            e.arena_bufs = Vec.new<bsr_vk_ffi.Buffer>()
+            e.arena_bda_base = 0u64
+            e.arena_total_bytes = 0u64
+            e.arena_w = 0u64
+            e.arena_h = 0u64
+        }
+        let created = bsr_vk_ffi.buffer_create(e.ctx, alloc_size, true)
+        let .Some(abuf) = created else { fail .ArenaBuffer }
+        e.arena_bufs.push(abuf)
+        e.arena_bda_base = bsr_vk_ffi.buffer_bda(abuf)
+        e.arena_total_bytes = alloc_size
+        e.arena_w = need_w
+        e.arena_h = need_h
+    }
+    e.winograd_ws_bytes = max_winograd_ws_bytes(e.model, need_w, need_h)
+    let arena_buf = e.arena_bufs[0u64]
+    let arena_bda = e.arena_bda_base
+
+    // Locate raw-input and output slot offsets from the backend-neutral slot plan.
+    let mut_raw_off: u64 = 0u64
+    let out_off: u64 = 0u64
+    let si: u64 = 0u64
+    while si < e.model.slots.len() {
+        let ps = schedule.slot_sizes[si]
+        let s = e.model.slots[si]
+        if (s.flags & bsr_format.SLOT_RAW_INPUT_RGBA8) != 0u8 { mut_raw_off = ps.byte_offset }
+        if (s.flags & bsr_format.SLOT_IS_OUTPUT) != 0u8 { out_off = ps.byte_offset }
+        si += 1u64
+    }
+
+    let total_ops = e.model.ops.len()
+    let per_op_total: Vec<u64> = Vec.filled<u64>(total_ops, 0u64)
+    let total_gpu_ns: u64 = 0u64
+    let num_tiles = schedule.tiles.len()
+
+    let tile_i: u64 = 0u64
+    while tile_i < num_tiles {
+        let t = schedule.tiles[tile_i]
+        let tw = t.in_w
+        let th = t.in_h
+        if tw == 0u32 || th == 0u32 { fail .BadShape }
+        let tw64 = tw.to_u64()
+        let th64 = th.to_u64()
+
+        // Upload tile input into the raw RGBA input slot.
+        if input_is_rgba {
+            let full_tile = t.in_x == 0u32 && t.in_y == 0u32 && tw == width && th == height
+            if full_tile {
+                // RGBA8-native callers: no CPU conversion or temporary copy for full-frame tiles.
+                let need = tw64 * th64 * 4u64
+                let wrc = bsr_vk_ffi.buffer_write(e.ctx, arena_buf, mut_raw_off, rgb[0u64..need])
+                if wrc != bsr_vk_ffi.BSR_VK_OK { fail .InputWrite }
+            } else {
+                let raw: Vec<u8> = Vec.filled<u8>(tw64 * th64 * 4u64, 0u8)
+                let yy: u64 = 0u64
+                while yy < th64 {
+                    let xx: u64 = 0u64
+                    while xx < tw64 {
+                        let sx = t.in_x.to_u64() + xx
+                        let sy = t.in_y.to_u64() + yy
+                        let src_idx = (sy * w64 + sx) * 4u64
+                        let dst_idx = (yy * tw64 + xx) * 4u64
+                        raw[dst_idx] = rgb[src_idx]
+                        raw[dst_idx + 1u64] = rgb[src_idx + 1u64]
+                        raw[dst_idx + 2u64] = rgb[src_idx + 2u64]
+                        raw[dst_idx + 3u64] = rgb[src_idx + 3u64]
+                        xx += 1u64
+                    }
+                    yy += 1u64
+                }
+                let wrc = bsr_vk_ffi.buffer_write(e.ctx, arena_buf, mut_raw_off, raw.view_of())
+                if wrc != bsr_vk_ffi.BSR_VK_OK { fail .InputWrite }
+            }
+        } else {
+            // RGB8 inputs (CLI PPM path): unpack into the RGBA8 raw input slot.
+            let raw: Vec<u8> = Vec.filled<u8>(tw64 * th64 * 4u64, 255u8)
+            let yy: u64 = 0u64
+            while yy < th64 {
+                let xx: u64 = 0u64
+                while xx < tw64 {
+                    let sx = t.in_x.to_u64() + xx
+                    let sy = t.in_y.to_u64() + yy
+                    let src_idx = (sy * w64 + sx) * 3u64
+                    let dst_idx = (yy * tw64 + xx) * 4u64
+                    raw[dst_idx] = rgb[src_idx]
+                    raw[dst_idx + 1u64] = rgb[src_idx + 1u64]
+                    raw[dst_idx + 2u64] = rgb[src_idx + 2u64]
+                    raw[dst_idx + 3u64] = 255u8
+                    xx += 1u64
+                }
+                yy += 1u64
+            }
+            let wrc = bsr_vk_ffi.buffer_write(e.ctx, arena_buf, mut_raw_off, raw.view_of())
+            if wrc != bsr_vk_ffi.BSR_VK_OK { fail .InputWrite }
+        }
+
+        // Lower the backend-neutral planned dispatches into Vulkan dispatches.
+        let dispatches: Vec<bsr_vk_ffi.DispatchOp> = Vec.with_capacity<bsr_vk_ffi.DispatchOp>(schedule.ops.len())
+        let op_map: Vec<u64> = Vec.with_capacity<u64>(schedule.ops.len())
+        let pi: u64 = 0u64
+        while pi < schedule.ops.len() {
+            let pd = schedule.ops[pi]
+            let pipes = e.op_pipes[pd.logical_op.to_u64()]
+            let pipe = if pd.stage == 0u8 { pipes.p0 } else if pd.stage == 1u8 { pipes.p1 } else { pipes.p2 }
+            let pc = bsr_vk_ffi.PushConstants {
+                src0_ptr: pointer_of(pd.src0_offset, arena_bda),
+                src1_ptr: pointer_of(pd.src1_offset, arena_bda),
+                src2_ptr: pointer_of(pd.src2_offset, arena_bda),
+                dst_ptr: pointer_of(pd.dst_offset, arena_bda),
+                weight_ptr: pointer_of(pd.weight_offset, e.weight_bda),
+                bias_ptr: pointer_of(pd.bias_offset, e.weight_bda),
+                aux_ptr: pointer_of(pd.aux_offset, e.weight_bda),
+                width: tw,
+                height: th,
+            }
+            // Compute per-tile workgroup counts from the actual (possibly edge) tile dims
+            // instead of the max tile dims used by the planner.
+            let grid = bsr_plan.dispatch_grid(e.model, pd.logical_op.to_u64(), pd.stage, pd.shader, tw, th)
+            dispatches.push(bsr_vk_ffi.DispatchOp {
+                pipeline: bsr_vk_ffi.Pipeline.raw(pipe),
+                pc: pc,
+                group_x: grid.0,
+                group_y: grid.1,
+                group_z: grid.2,
+                barrier_before: if pd.barrier_before { 1u8 } else { 0u8 },
+            })
+            op_map.push(pd.logical_op.to_u64())
+            pi += 1u64
+        }
+
+        let do_prof = capture_timing && bsr_vk_ffi.has_timestamps(e.ctx)
+        if do_prof {
+            let disp_ns: Vec<u64> = Vec.filled<u64>(dispatches.len(), 0u64)
+            let (rc, gpu_ns) = bsr_vk_ffi.execute_schedule_profile(e.ctx, dispatches.view_of(), mut disp_ns)
+            if rc != bsr_vk_ffi.BSR_VK_OK { fail .Submit }
+            total_gpu_ns += gpu_ns
+            let di: u64 = 0u64
+            while di < disp_ns.len() {
+                let li = op_map[di]
+                per_op_total[li] = per_op_total[li] + disp_ns[di]
+                di += 1u64
+            }
+        } else {
+            let (rc, _gpu_ns) = bsr_vk_ffi.execute_schedule(e.ctx, dispatches.view_of())
+            if rc != bsr_vk_ffi.BSR_VK_OK { fail .Submit }
+        }
+
+        let tile_w_out = tw64 * scale
+        let tile_h_out = th64 * scale
+        let tile_out_len = tile_w_out * tile_h_out * 4u64
+        let full_frame_single = num_tiles == 1u64 &&
+            t.in_x == 0u32 && t.in_y == 0u32 &&
+            t.in_w == width && t.in_h == height &&
+            t.valid_x_off == 0u32 && t.valid_y_off == 0u32 &&
+            t.valid_w == t.in_w && t.valid_h == t.in_h
+        if full_frame_single {
+            // Single full-frame tile: read the GPU output straight into the caller's buffer.
+            let rrc = bsr_vk_ffi.buffer_read(e.ctx, arena_buf, out_off, mut out[0u64..tile_out_len])
+            if rrc != bsr_vk_ffi.BSR_VK_OK { fail .OutputRead }
+        } else {
+            let tile_rgba: Vec<u8> = Vec.filled<u8>(tile_out_len, 0u8)
+            let rrc = bsr_vk_ffi.buffer_read(e.ctx, arena_buf, out_off, mut tile_rgba)
+            if rrc != bsr_vk_ffi.BSR_VK_OK { fail .OutputRead }
+
+            let x0 = t.valid_x_off.to_u64() * scale
+            let y0 = t.valid_y_off.to_u64() * scale
+            let cw = t.valid_w.to_u64() * scale
+            let chh = t.valid_h.to_u64() * scale
+            let dx0 = t.dst_x.to_u64() * scale
+            let dy0 = t.dst_y.to_u64() * scale
+            let row: u64 = 0u64
+            while row < chh {
+                let col: u64 = 0u64
+                while col < cw {
+                    let src_pix = ((y0 + row) * tile_w_out + (x0 + col)) * 4u64
+                    let dst_pix = ((dy0 + row) * out_w + (dx0 + col)) * 4u64
+                    out[dst_pix] = tile_rgba[src_pix]
+                    out[dst_pix + 1u64] = tile_rgba[src_pix + 1u64]
+                    out[dst_pix + 2u64] = tile_rgba[src_pix + 2u64]
+                    out[dst_pix + 3u64] = tile_rgba[src_pix + 3u64]
+                    col += 1u64
+                }
+                row += 1u64
+            }
+        }
+
+        emit_progress_native(progress, bsr_plan.ProgressEvent {
+            stage: bsr_plan.PROGRESS_TILE,
+            done: (tile_i + 1u64).to_u32(),
+            total: num_tiles.to_u32(),
+            tile_index: tile_i.to_u32(),
+            op_index: e.model.ops.len().to_u32(),
+            op_total: e.model.ops.len().to_u32(),
+        })
+        tile_i += 1u64
+    }
+
+    emit_progress_native(progress, bsr_plan.ProgressEvent {
+        stage: bsr_plan.PROGRESS_DONE, done: num_tiles.to_u32(), total: num_tiles.to_u32(),
+        tile_index: 0u32, op_index: e.model.ops.len().to_u32(), op_total: e.model.ops.len().to_u32(),
+    })
+
+    RunTiming { gpu_ns: total_gpu_ns, per_op_ns: per_op_total }
+}
+
+/// Backwards-compatible one-shot wrapper used by simple callers.
+pub fn upscale_rgb8(
+    model: bsr_format.BsrModel,
+    blob: [u8],
+    model_path: str,
+    rgb: [u8],
+    width: u32,
+    height: u32,
+    max_tile_px: u32,
+) -> Vec<u8> needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { EngineError } {
+    let _ = model
+    let empty: Vec<u8> = Vec.new<u8>()
+    let created = create_engine(blob, model_path, 0u8, empty.view_of(), false)?
+    let .Some(eng) = created else { fail .CtxCreate }
+    let res: Option<RunResult> = try {
+        let r = run_engine(mut eng, rgb, width, height, max_tile_px, false)?
+        Option.Some(r)
+    } catch {
+        _ => Option.None
+    }
+    destroy_engine(move eng)
+    match res {
+        .Some(r) => r.rgba,
+        .None => fail .Compute,
+    }
+}

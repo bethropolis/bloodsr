@@ -1,0 +1,34 @@
+{
+  "name": "@bloodsr/web",
+  "version": "0.1.0",
+  "description": "Tiny WebGPU/WebWorker runner for BloodSR .bsr super-resolution models (FP16 storage with automatic F32 fallback, CPU-WASM fallback).",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./worker": "./dist/worker.js"
+  },
+  "files": [
+    "dist",
+    "wasm",
+    "src"
+  ],
+  "scripts": {
+    "build": "bash ../../scripts/build_web.sh",
+    "types": "bun x tsc -p tsconfig.json",
+    "test:cpu": "bun test/smoke_cpu.mjs",
+    "test:worker": "bun test/smoke_worker.mjs",
+    "test:canary": "bun test/smoke_canary.mjs",
+    "test": "bun test/smoke_cpu.mjs && bun test/smoke_worker.mjs && bun test/smoke_canary.mjs"
+  },
+  "sideEffects": false,
+  "devDependencies": {
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^7.1.2"
+  }
+}

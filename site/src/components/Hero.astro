@@ -1,0 +1,27 @@
+---
+import { heroStats } from "../data/metrics";
+---
+
+<section class="hero">
+  <div class="kicker"><span class="dot"></span>Blood &middot; Vulkan &middot; WebGPU &middot; Zero ONNX</div>
+  <h1>Tiny native super-resolution.</h1>
+  <p class="lead">
+    Standalone 2&times; RGB super-resolution engine written in Blood for anime covers,
+    photography, manga, game textures, and UI art. Ships without ONNX Runtime or PyTorch at
+    runtime across Android ARM64, desktop, and the browser.
+  </p>
+  <div class="hero-cta">
+    <a class="btn-ghost" href="#demo">Try live 2&times; demo &darr;</a>
+    <a class="btn-ghost" href="#sdk">Embed SDK &darr;</a>
+  </div>
+  <div class="hero-stats">
+    {
+      heroStats.map((stat) => (
+        <div>
+          <div class="stat-k">{stat.label}</div>
+          <div class="stat-v">{stat.value}</div>
+        </div>
+      ))
+    }
+  </div>
+</section>

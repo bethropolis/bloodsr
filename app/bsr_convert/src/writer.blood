@@ -1,0 +1,787 @@
+namespace bsr_convert.writer
+
+// `.bsr` v1 three-zone serializer, Zone 2 metadata JSON builder and native
+// driver-canary generation via `pkg/bsr_cpu` (matching tools/bsr_convert/bsr_spec.py).
+
+// ---------------------------------------------------------------------------
+// Model description types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct SlotSpec {
+    pub slot_id: u16,
+    pub channels_padded: u16,
+    pub scale_num: u8,
+    pub dtype: u8,
+    pub flags: u8,
+    pub spatial_mult: u8,
+    pub alias_group: u16,
+    pub first_op: u16,
+    pub last_op: u16,
+}
+
+pub struct TensorSpec {
+    pub offset: u64,
+    pub byte_size: u32,
+    pub dtype: u8,
+    pub layout: u8,
+    pub rank: u8,
+    pub dims: [u16; 4],
+    pub aux_scale: f32,
+    pub raw: Vec<u8>,
+}
+
+pub struct OpSpec {
+    pub opcode: u16,
+    pub act_kind: u8,
+    pub epilogue_flags: u8,
+    pub in_slot0: u16,
+    pub in_slot1: u16,
+    pub in_slot2: u16,
+    pub out_slot: u16,
+    pub weight_tid: u16,
+    pub bias_tid: u16,
+    pub aux_param_tid: u16,
+    pub scratch_slot: u16,
+    pub in_c: u16,
+    pub out_c: u16,
+    pub in_c_pad: u16,
+    pub out_c_pad: u16,
+    pub barrier_wait_mask: u32,
+    pub shader_variant_id: u16,
+    pub wg_hint_x: u8,
+    pub wg_hint_y: u8,
+    pub alpha: f32,
+    pub pad_mode: u8,
+    pub stride: u16,
+    pub dilation: u16,
+    pub groups: u16,
+    pub input_fmt: u8,
+    pub residual_scale: f32,
+}
+
+pub struct ModelSpec {
+    pub arch_id: u16,
+    pub scale: u8,
+    pub in_channels: u8,
+    pub out_channels: u8,
+    pub recommended_halo_px: u8,
+    pub tile_align_px: u8,
+    pub flags: u16,
+    pub required_features: u32,
+    pub in_mean: [f32; 3],
+    pub in_scale: f32,
+    pub out_mean: [f32; 3],
+    pub out_scale: f32,
+    pub slots: Vec<SlotSpec>,
+    pub tensors: Vec<TensorSpec>,
+    pub ops: Vec<OpSpec>,
+}
+
+pub fn new_slot(
+    slot_id: u16,
+    channels_padded: u16,
+    scale_num: u8,
+    dtype: u8,
+    flags: u8,
+    spatial_mult: u8,
+) -> SlotSpec {
+    SlotSpec {
+        slot_id: slot_id,
+        channels_padded: channels_padded,
+        scale_num: scale_num,
+        dtype: dtype,
+        flags: flags,
+        spatial_mult: spatial_mult,
+        alias_group: 0u16,
+        first_op: 0u16,
+        last_op: 0u16,
+    }
+}
+
+pub fn new_op(opcode: u16, in_slot0: u16, out_slot: u16) -> OpSpec {
+    OpSpec {
+        opcode: opcode,
+        act_kind: bsr_format.ACT_NONE,
+        epilogue_flags: 0u8,
+        in_slot0: in_slot0,
+        in_slot1: bsr_format.NONE_ID,
+        in_slot2: bsr_format.NONE_ID,
+        out_slot: out_slot,
+        weight_tid: bsr_format.NONE_ID,
+        bias_tid: bsr_format.NONE_ID,
+        aux_param_tid: bsr_format.NONE_ID,
+        scratch_slot: bsr_format.NONE_ID,
+        in_c: 0u16,
+        out_c: 0u16,
+        in_c_pad: 0u16,
+        out_c_pad: 0u16,
+        barrier_wait_mask: 0u32,
+        shader_variant_id: 0u16,
+        wg_hint_x: 0u8,
+        wg_hint_y: 0u8,
+        alpha: 0.0f32,
+        pad_mode: bsr_format.PAD_MODE_ZERO,
+        stride: 1u16,
+        dilation: 1u16,
+        groups: 1u16,
+        input_fmt: bsr_format.INPUT_FMT_F16_NHWC,
+        residual_scale: 1.0f32,
+    }
+}
+
+pub fn new_model(arch_id: u16, flags: u16, recommended_halo_px: u8) -> ModelSpec {
+    ModelSpec {
+        arch_id: arch_id,
+        scale: 2u8,
+        in_channels: 3u8,
+        out_channels: 3u8,
+        recommended_halo_px: recommended_halo_px,
+        tile_align_px: 4u8,
+        flags: flags,
+        required_features: bsr_format.REQUIRED_FEATURES_V1,
+        in_mean: [0.0f32, 0.0f32, 0.0f32],
+        in_scale: 1.0f32,
+        out_mean: [0.0f32, 0.0f32, 0.0f32],
+        out_scale: 1.0f32,
+        slots: Vec.new<SlotSpec>(),
+        tensors: Vec.new<TensorSpec>(),
+        ops: Vec.new<OpSpec>(),
+    }
+}
+
+pub fn add_slot(mut m: ModelSpec, s: SlotSpec) -> u16 {
+    let sid = m.slots.len().to_u16()
+    m.slots.push(s)
+    sid
+}
+
+pub fn add_tensor(
+    mut m: ModelSpec,
+    move raw: Vec<u8>,
+    dtype: u8,
+    layout: u8,
+    dims: [u16; 4],
+    rank: u8,
+) -> u16 {
+    let tid = m.tensors.len().to_u16()
+    let n = raw.len()
+    let bs: u32 = if n > 4294967295u64 { 0u32 } else { n.to_u32() }
+    m.tensors.push(TensorSpec {
+        offset: 0u64,
+        byte_size: bs,
+        dtype: dtype,
+        layout: layout,
+        rank: rank,
+        dims: dims,
+        aux_scale: 1.0f32,
+        raw: move raw,
+    })
+    tid
+}
+
+pub fn add_vec4_f32(mut m: ModelSpec, values: [f32]) -> u16 {
+    let packed = bsr_convert.swizzle.pack_vec4_f32(values)
+    add_tensor(mut m, move packed.bytes, bsr_format.DTYPE_F32,
+        bsr_format.LAYOUT_VEC4_FP32, packed.dims, 1u8)
+}
+
+pub fn add_op(mut m: ModelSpec, move op: OpSpec) -> u16 {
+    let idx = m.ops.len().to_u16()
+    m.ops.push(op)
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// Static liveness analysis, alias graph coloring and barrier masks
+// (port of tools/bsr_convert/scheduler.py)
+// ---------------------------------------------------------------------------
+
+priv fn find_slot(m: ModelSpec, slot_id: u16) -> u64 {
+    let i: u64 = 0u64
+    while i < m.slots.len() {
+        if m.slots[i].slot_id == slot_id { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn assign_aliases_and_barriers(mut m: ModelSpec) -> u16 {
+    let n = m.slots.len()
+    let first: Vec<u64> = Vec.filled<u64>(n, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let last: Vec<u64> = Vec.filled<u64>(n, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let oi: u64 = 0u64
+    while oi < m.ops.len() {
+        let op = m.ops[oi]
+        touch_slot(m, mut first, mut last, op.in_slot0, oi)
+        touch_slot(m, mut first, mut last, op.in_slot1, oi)
+        touch_slot(m, mut first, mut last, op.in_slot2, oi)
+        touch_slot(m, mut first, mut last, op.scratch_slot, oi)
+        touch_slot(m, mut first, mut last, op.out_slot, oi)
+        oi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n {
+        if first[si] == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            m.slots[si].first_op = 0u16
+        } else {
+            m.slots[si].first_op = first[si].to_u16()
+        }
+        if last[si] == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            m.slots[si].last_op = m.ops.len().to_u16()
+        } else {
+            m.slots[si].last_op = last[si].to_u16()
+        }
+        si += 1u64
+    }
+
+    // Sort slot indices by (first_op asc, last_op desc, slot_id asc).
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { sorted.push(i) }
+    insertion_sort_slots(m, mut sorted)
+
+    let color_last: Vec<u64> = Vec.new<u64>()
+    for idx in sorted {
+        let s = m.slots[idx]
+        let fo = s.first_op.to_u64()
+        let lo = s.last_op.to_u64()
+        let color: i64 = -1i64
+        let c: u64 = 0u64
+        while c < color_last.len() {
+            if color < 0i64 && color_last[c] < fo {
+                color = c.to_i64()
+                color_last[c] = lo
+            }
+            c += 1u64
+        }
+        let chosen: u64 = if color < 0i64 {
+            let nc = color_last.len()
+            color_last.push(lo)
+            nc
+        } else {
+            color.to_u64()
+        }
+        m.slots[idx].alias_group = chosen.to_u16()
+    }
+
+    // Emit barrier_wait_mask.
+    let dirty: u32 = 0u32
+    let k: u64 = 0u64
+    while k < m.ops.len() {
+        let op = m.ops[k]
+        let needed: u32 = 0u32
+        needed = or_mask(needed, m, op.in_slot0)
+        needed = or_mask(needed, m, op.in_slot1)
+        needed = or_mask(needed, m, op.in_slot2)
+        needed = or_mask(needed, m, op.scratch_slot)
+        needed = or_mask(needed, m, op.out_slot)
+        let wait = dirty & needed
+        m.ops[k].barrier_wait_mask = wait
+        let out_idx = find_slot(m, op.out_slot)
+        let out_group = m.slots[out_idx].alias_group
+        dirty = (dirty & ~wait) | (1u32 << out_group)
+        if op.scratch_slot != bsr_format.NONE_ID {
+            let sc_idx = find_slot(m, op.scratch_slot)
+            dirty |= 1u32 << m.slots[sc_idx].alias_group
+        }
+        k += 1u64
+    }
+    color_last.len().to_u16()
+}
+
+priv fn touch_slot(
+    m: ModelSpec,
+    mut first: Vec<u64>,
+    mut last: Vec<u64>,
+    sid: u16,
+    op_idx: u64,
+) {
+    if sid == bsr_format.NONE_ID { return }
+    let idx = find_slot(m, sid)
+    if idx >= first.len() { return }
+    if first[idx] == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        first[idx] = op_idx
+    }
+    last[idx] = op_idx
+}
+
+priv fn or_mask(mask: u32, m: ModelSpec, sid: u16) -> u32 {
+    if sid == bsr_format.NONE_ID { return mask }
+    let idx = find_slot(m, sid)
+    mask | (1u32 << m.slots[idx].alias_group)
+}
+
+priv fn slot_before(m: ModelSpec, a: u64, b: u64) -> bool {
+    let sa = m.slots[a]
+    let sb = m.slots[b]
+    if sa.first_op != sb.first_op { return sa.first_op < sb.first_op }
+    if sa.last_op != sb.last_op { return sa.last_op > sb.last_op }
+    sa.slot_id < sb.slot_id
+}
+
+priv fn insertion_sort_slots(m: ModelSpec, mut order: Vec<u64>) {
+    let n = order.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && slot_before(m, key, order[j - 1u64]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+// ---------------------------------------------------------------------------
+
+priv fn align_up(value: u64, alignment: u64) -> u64 {
+    ((value + alignment - 1u64) / alignment) * alignment
+}
+
+pub fn build_model(m: ModelSpec, metadata_json: [u8]) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let n_slots = m.slots.len()
+    let n_tensors = m.tensors.len()
+    let n_ops = m.ops.len()
+    if n_slots == 0u64 || n_slots > 65534u64 {
+        fail bsr_convert.common.ConvertError { message: "writer: invalid slot count" }
+    }
+    if n_tensors > 65534u64 || n_ops > 65534u64 {
+        fail bsr_convert.common.ConvertError { message: "writer: table too large" }
+    }
+    if metadata_json.len() > bsr_format.MAX_METADATA_BYTES {
+        fail bsr_convert.common.ConvertError { message: "writer: Zone 2 metadata exceeds MAX_METADATA_BYTES" }
+    }
+
+    // num_phys = max(alias_group) + 1
+    let max_group: u64 = 0u64
+    for s in m.slots {
+        if s.alias_group.to_u64() > max_group { max_group = s.alias_group.to_u64() }
+    }
+    let num_phys = max_group + 1u64
+    if num_phys > bsr_format.MAX_PHYS_BUFFERS {
+        fail bsr_convert.common.ConvertError { message: "writer: alias coloring needs more than MAX_PHYS_BUFFERS (32) physical buffers" }
+    }
+
+    // Classify tensors into the F16_WEIGHTS and F32_PARAMS sub-slabs.
+    let offsets: Vec<u64> = Vec.filled<u64>(n_tensors, 0u64)
+    let cursor: u64 = 0u64
+    let f16_count: u64 = 0u64
+    for i in 0..n_tensors {
+        let t = m.tensors[i]
+        if t.dtype != bsr_format.DTYPE_F16 && t.dtype != bsr_format.DTYPE_F32 {
+            fail bsr_convert.common.ConvertError { message: "writer: tensors must be DTYPE_F16 weights or DTYPE_F32 params" }
+        }
+        if t.raw.len() > 4294967295u64 {
+            fail bsr_convert.common.ConvertError { message: "writer: tensor exceeds u32 byte_size" }
+        }
+    }
+    for i in 0..n_tensors {
+        let t = m.tensors[i]
+        if t.dtype == bsr_format.DTYPE_F16 {
+            let aligned = align_up(cursor, bsr_format.TENSOR_ALIGN)
+            offsets[i] = aligned
+            cursor = aligned + t.raw.len()
+            f16_count += 1u64
+        }
+    }
+    let f16_weights_size: u64 = if f16_count > 0u64 {
+        let aligned = align_up(cursor, bsr_format.TENSOR_ALIGN)
+        cursor = aligned
+        aligned
+    } else {
+        0u64
+    }
+    let f32_start = f16_weights_size
+    for i in 0..n_tensors {
+        let t = m.tensors[i]
+        if t.dtype == bsr_format.DTYPE_F32 {
+            let aligned = align_up(cursor, bsr_format.TENSOR_ALIGN)
+            offsets[i] = aligned
+            cursor = aligned + t.raw.len()
+        }
+    }
+    let f32_params_size = cursor - f32_start
+    if f16_weights_size > 4294967295u64 || f32_params_size > 4294967295u64 {
+        fail bsr_convert.common.ConvertError { message: "writer: Zone 1 sub-slab exceeds u32 header field" }
+    }
+
+    // Build Zone 1 slab (padded to PAGE_ALIGN with zeros).
+    let weight_raw_len = cursor
+    let weight_slab_size = align_up(if weight_raw_len > 0u64 { weight_raw_len } else { 1u64 }, bsr_format.PAGE_ALIGN)
+    let weight_slab: Vec<u8> = Vec.filled<u8>(weight_slab_size, 0u8)
+    for i in 0..n_tensors {
+        let t = m.tensors[i]
+        let off = offsets[i]
+        let k: u64 = 0u64
+        while k < t.raw.len() {
+            weight_slab[off + k] = t.raw[k]
+            k += 1u64
+        }
+    }
+    let weight_crc = bsr_format.crc32c(weight_slab.view_of())
+
+    // Zone 0 layout.
+    let slot_off = bsr_format.HEADER_SIZE
+    let slot_bytes_len = n_slots * bsr_format.SLOT_DESC_SIZE
+    let tensor_off = slot_off + slot_bytes_len
+    let tensor_bytes_len = n_tensors * bsr_format.TENSOR_DESC_SIZE
+    let op_off = tensor_off + tensor_bytes_len
+    let op_bytes_len = n_ops * bsr_format.OP_DESC_SIZE
+    let zone0_raw_len = op_off + op_bytes_len
+    let weight_slab_off = align_up(zone0_raw_len, bsr_format.PAGE_ALIGN)
+    let meta_bytes_len = metadata_json.len()
+    let meta_off = weight_slab_off + weight_slab_size
+    let total_len = meta_off + meta_bytes_len
+    let meta_crc = bsr_format.crc32c(metadata_json)
+
+    let out: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+
+    // Header
+    write_header(mut out, m, num_phys, slot_off.to_u32(), tensor_off.to_u32(), op_off.to_u32(),
+        0u32, weight_slab_off, weight_slab_size, weight_crc, meta_off,
+        meta_bytes_len.to_u32(), meta_crc, f16_weights_size.to_u32(), f32_params_size.to_u32())
+
+    // Slot table
+    let si: u64 = 0u64
+    while si < n_slots {
+        let s = m.slots[si]
+        let base = slot_off + si * bsr_format.SLOT_DESC_SIZE
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_SLOT_ID, s.slot_id)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_CHANNELS_PADDED, s.channels_padded)
+        out[base + bsr_format.SLOT_OFF_SCALE_NUM] = s.scale_num
+        out[base + bsr_format.SLOT_OFF_DTYPE] = s.dtype
+        out[base + bsr_format.SLOT_OFF_FLAGS] = s.flags
+        out[base + bsr_format.SLOT_OFF_SPATIAL_MULT] = s.spatial_mult
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_ALIAS_GROUP, s.alias_group)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_FIRST_OP, s.first_op)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_LAST_OP, s.last_op)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.SLOT_OFF_PAD, 0u16)
+        si += 1u64
+    }
+
+    // Tensor table
+    let ti: u64 = 0u64
+    while ti < n_tensors {
+        let t = m.tensors[ti]
+        let base = tensor_off + ti * bsr_format.TENSOR_DESC_SIZE
+        bsr_convert.common.wr_u64(mut out, base + bsr_format.TENSOR_OFF_OFFSET, offsets[ti])
+        bsr_convert.common.wr_u32(mut out, base + bsr_format.TENSOR_OFF_BYTE_SIZE, t.raw.len().to_u32())
+        out[base + bsr_format.TENSOR_OFF_DTYPE] = t.dtype
+        out[base + bsr_format.TENSOR_OFF_LAYOUT] = t.layout
+        out[base + bsr_format.TENSOR_OFF_RANK] = t.rank
+        out[base + bsr_format.TENSOR_OFF_PAD] = 0u8
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.TENSOR_OFF_DIMS, t.dims[0])
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.TENSOR_OFF_DIMS + 2u64, t.dims[1])
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.TENSOR_OFF_DIMS + 4u64, t.dims[2])
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.TENSOR_OFF_DIMS + 6u64, t.dims[3])
+        bsr_convert.common.wr_f32(mut out, base + bsr_format.TENSOR_OFF_AUX_SCALE, t.aux_scale)
+        bsr_convert.common.wr_u32(mut out, base + bsr_format.TENSOR_OFF_PAD2, 0u32)
+        ti += 1u64
+    }
+
+    // Op table
+    let oi: u64 = 0u64
+    while oi < n_ops {
+        let op = m.ops[oi]
+        let base = op_off + oi * bsr_format.OP_DESC_SIZE
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_OPCODE, op.opcode)
+        out[base + bsr_format.OP_OFF_ACT_KIND] = op.act_kind
+        out[base + bsr_format.OP_OFF_EPILOGUE_FLAGS] = op.epilogue_flags
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_IN_SLOT0, op.in_slot0)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_IN_SLOT1, op.in_slot1)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_IN_SLOT2, op.in_slot2)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_OUT_SLOT, op.out_slot)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_WEIGHT_TID, op.weight_tid)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_BIAS_TID, op.bias_tid)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_AUX_PARAM_TID, op.aux_param_tid)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_SCRATCH_SLOT, op.scratch_slot)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_IN_C, op.in_c)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_OUT_C, op.out_c)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_IN_C_PAD, op.in_c_pad)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_OUT_C_PAD, op.out_c_pad)
+        bsr_convert.common.wr_u32(mut out, base + bsr_format.OP_OFF_BARRIER_WAIT_MASK, op.barrier_wait_mask)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_SHADER_VARIANT_ID, op.shader_variant_id)
+        out[base + bsr_format.OP_OFF_WG_HINT_X] = op.wg_hint_x
+        out[base + bsr_format.OP_OFF_WG_HINT_Y] = op.wg_hint_y
+        bsr_convert.common.wr_f32(mut out, base + bsr_format.OP_OFF_ALPHA, op.alpha)
+        out[base + bsr_format.OP_OFF_PAD_MODE] = op.pad_mode
+        out[base + bsr_format.OP_OFF_PAD0] = 0u8
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_STRIDE, op.stride)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_DILATION, op.dilation)
+        bsr_convert.common.wr_u16(mut out, base + bsr_format.OP_OFF_GROUPS, op.groups)
+        out[base + bsr_format.OP_OFF_INPUT_FMT] = op.input_fmt
+        // pad1 (3 bytes) + reserved (8 bytes) stay zero
+        bsr_convert.common.wr_f32(mut out, base + bsr_format.OP_OFF_RESIDUAL_SCALE, op.residual_scale)
+        oi += 1u64
+    }
+
+    // Weight slab
+    let wi: u64 = 0u64
+    while wi < weight_slab_size {
+        out[weight_slab_off + wi] = weight_slab[wi]
+        wi += 1u64
+    }
+
+    // Zone 2 metadata
+    let mi: u64 = 0u64
+    while mi < meta_bytes_len {
+        out[meta_off + mi] = metadata_json[mi]
+        mi += 1u64
+    }
+
+    // Zone 0 control CRC over header+slots+tensors+ops+pad with control_crc32c = 0.
+    let zone0_view = out[0u64..weight_slab_off]
+    let ctrl_crc = bsr_format.crc32c(zone0_view)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_CONTROL_CRC32C, ctrl_crc)
+    out
+}
+
+priv fn write_header(
+    mut out: Vec<u8>,
+    m: ModelSpec,
+    num_phys: u64,
+    slot_off: u32,
+    tensor_off: u32,
+    op_off: u32,
+    ctrl_crc: u32,
+    weight_slab_off: u64,
+    weight_slab_size: u64,
+    weight_crc: u32,
+    meta_off: u64,
+    meta_size: u32,
+    meta_crc: u32,
+    f16_weights_size: u32,
+    f32_params_size: u32,
+) {
+    out[0u64] = bsr_format.BSR_MAGIC_0
+    out[1u64] = bsr_format.BSR_MAGIC_1
+    out[2u64] = bsr_format.BSR_MAGIC_2
+    out[3u64] = bsr_format.BSR_MAGIC_3
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_VERSION, bsr_format.BSR_VERSION)
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_FLAGS, m.flags)
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_ARCH_ID, m.arch_id)
+    out[bsr_format.HEADER_OFF_SCALE] = m.scale
+    out[bsr_format.HEADER_OFF_IN_CHANNELS] = m.in_channels
+    out[bsr_format.HEADER_OFF_OUT_CHANNELS] = m.out_channels
+    out[bsr_format.HEADER_OFF_RECOMMENDED_HALO_PX] = m.recommended_halo_px
+    out[bsr_format.HEADER_OFF_TILE_ALIGN_PX] = m.tile_align_px
+    out[bsr_format.HEADER_OFF_PAD0] = 0u8
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_NUM_SLOTS, m.slots.len().to_u16())
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_NUM_TENSORS, m.tensors.len().to_u16())
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_NUM_OPS, m.ops.len().to_u16())
+    bsr_convert.common.wr_u16(mut out, bsr_format.HEADER_OFF_NUM_PHYS_BUFFERS, num_phys.to_u16())
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_SLOT_TABLE_OFFSET, slot_off)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_TENSOR_TABLE_OFFSET, tensor_off)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_OP_TABLE_OFFSET, op_off)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_CONTROL_CRC32C, ctrl_crc)
+    bsr_convert.common.wr_u64(mut out, bsr_format.HEADER_OFF_WEIGHT_SLAB_OFFSET, weight_slab_off)
+    bsr_convert.common.wr_u64(mut out, bsr_format.HEADER_OFF_WEIGHT_SLAB_SIZE, weight_slab_size)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_WEIGHT_CRC32C, weight_crc)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_REQUIRED_FEATURES, m.required_features)
+    bsr_convert.common.wr_u64(mut out, bsr_format.HEADER_OFF_METADATA_OFFSET, meta_off)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_METADATA_SIZE, meta_size)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_METADATA_CRC32C, meta_crc)
+    // in_mean (4 floats at 80..96), in_scale at 96
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_IN_MEAN, m.in_mean[0])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_IN_MEAN + 4u64, m.in_mean[1])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_IN_MEAN + 8u64, m.in_mean[2])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_IN_MEAN + 12u64, 0.0f32)
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_IN_SCALE, m.in_scale)
+    // out_mean (4 floats at 100..116), out_scale at 116
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_OUT_MEAN, m.out_mean[0])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_OUT_MEAN + 4u64, m.out_mean[1])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_OUT_MEAN + 8u64, m.out_mean[2])
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_OUT_MEAN + 12u64, 0.0f32)
+    bsr_convert.common.wr_f32(mut out, bsr_format.HEADER_OFF_OUT_SCALE, m.out_scale)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_F16_WEIGHTS_SIZE, f16_weights_size)
+    bsr_convert.common.wr_u32(mut out, bsr_format.HEADER_OFF_F32_PARAMS_SIZE, f32_params_size)
+}
+
+// ---------------------------------------------------------------------------
+// Canary generation
+// ---------------------------------------------------------------------------
+
+/// Deterministic 8x8 RGBA8 canary pattern (documented in BSR_FORMAT_SPEC.md).
+pub fn canary_input_rgba8() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            out.push(((x * 37u64 + y * 53u64 + 11u64) & 255u64).to_u8())
+            out.push(((x * 17u64 + y * 29u64 + 97u64) & 255u64).to_u8())
+            out.push(((x * 61u64 + y * 7u64 + 173u64) & 255u64).to_u8())
+            out.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+pub fn canary_input_rgb(rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(192u64)
+    let p: u64 = 0u64
+    while p < 64u64 {
+        out.push(rgba[p * 4u64])
+        out.push(rgba[p * 4u64 + 1u64])
+        out.push(rgba[p * 4u64 + 2u64])
+        p += 1u64
+    }
+    out
+}
+
+/// Runs the 8x8 canary through the FP32 CPU oracle (`pkg/bsr_cpu`) and returns the
+/// 16x16 RGBA8 expected output. `canary_blob` must be a Direct/O8 `.bsr` blob
+/// (for Winograd models, build the equivalent Direct schedule first).
+pub fn compute_canary_expected(canary_blob: [u8]) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let rgba = canary_input_rgba8()
+    let rgb = canary_input_rgb(rgba.view_of())
+    let result: Option<Vec<u8>> = try {
+        let r = bsr_cpu.run_bsr_blob(canary_blob, rgb.view_of(), 8u32, 8u32)?
+        Option.Some(r)
+    } catch {
+        e => {
+            let msg = match e {
+                .ParseFailed => "writer: canary CPU run failed (parse error)",
+                .UnsupportedOp { opcode } => "writer: canary CPU run hit unsupported opcode ${opcode}",
+                .UnsupportedLayout { layout } => "writer: canary CPU run hit unsupported layout ${layout}",
+                .BadShape => "writer: canary CPU run failed (bad shape)",
+            }
+            fail bsr_convert.common.ConvertError { message: msg }
+        }
+    }
+    match result {
+        .Some(r) => {
+            if r.len() != bsr_format.CANARY_OUTPUT_BYTES {
+                fail bsr_convert.common.ConvertError { message: "writer: canary output must be 16x16 RGBA8" }
+            }
+            r
+        }
+        .None => fail bsr_convert.common.ConvertError { message: "writer: canary CPU run produced no output" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zone 2 metadata JSON
+// ---------------------------------------------------------------------------
+
+pub struct ModelMetadataSpec {
+    pub model_name: str,
+    pub arch: str,
+    pub mode: str,
+    pub license: str,
+    pub creator_attribution: str,
+    pub source_url: str,
+    pub source_sha256: str,
+    pub converter_version: str,
+    pub has_canary: bool,
+    pub canary_input_rgba8: Vec<u8>,
+    pub canary_expected_rgba8: Vec<u8>,
+    pub max_mae_lsb: f64,
+    pub max_abs_lsb: f64,
+}
+
+fn bb(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+pub fn json_escape_into(mut out: Vec<u8>, s: str) {
+    out.push(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if b == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if b == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if b == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if b == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if b == 8u8 {
+            out.push(92u8)
+            out.push(98u8)
+        } else if b == 12u8 {
+            out.push(92u8)
+            out.push(102u8)
+        } else if b < 32u8 {
+            out.push(92u8)
+            out.push(117u8)
+            out.push(48u8)
+            out.push(48u8)
+            out.push(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+            out.push(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out.push(34u8)
+}
+
+priv fn kv_str(mut out: Vec<u8>, key: str, val: str) {
+    bb(mut out, "  \"")
+    bb(mut out, key)
+    bb(mut out, "\": ")
+    json_escape_into(mut out, val)
+    bb(mut out, ",\n")
+}
+
+pub fn build_metadata_json(spec: ModelMetadataSpec) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    bb(mut out, "{\n")
+    kv_str(mut out, "arch", spec.arch)
+    kv_str(mut out, "converter_version", spec.converter_version)
+    kv_str(mut out, "creator_attribution", spec.creator_attribution)
+    if spec.has_canary {
+        let expected = spec.canary_expected_rgba8.view_of()
+        let digest = std.crypto.sha256(expected)
+        bb(mut out, "  \"driver_canary\": {\n")
+        bb(mut out, "    \"expected_rgba8_hex\": ")
+        json_escape_into(mut out, std.enc.hex_str(expected))
+        bb(mut out, ",\n")
+        bb(mut out, "    \"expected_rgba8_sha256\": ")
+        json_escape_into(mut out, std.enc.hex_str(digest))
+        bb(mut out, ",\n")
+        bb(mut out, "    \"input_height\": 8,\n")
+        bb(mut out, "    \"input_rgba8_hex\": ")
+        json_escape_into(mut out, std.enc.hex_str(spec.canary_input_rgba8.view_of()))
+        bb(mut out, ",\n")
+        bb(mut out, "    \"input_width\": 8,\n")
+        bb(mut out, "    \"max_abs_lsb\": ")
+        bb(mut out, std.text.fmt_f64_fixed(spec.max_abs_lsb, 1u64))
+        bb(mut out, ",\n")
+        bb(mut out, "    \"max_mae_lsb\": ")
+        bb(mut out, std.text.fmt_f64_fixed(spec.max_mae_lsb, 1u64))
+        bb(mut out, ",\n")
+        bb(mut out, "    \"output_height\": 16,\n")
+        bb(mut out, "    \"output_width\": 16,\n")
+        bb(mut out, "    \"version\": 1\n")
+        bb(mut out, "  },\n")
+    }
+    kv_str(mut out, "license", spec.license)
+    kv_str(mut out, "mode", spec.mode)
+    kv_str(mut out, "model_name", spec.model_name)
+    kv_str(mut out, "source_pth_sha256", spec.source_sha256)
+    kv_str(mut out, "source_sha256", spec.source_sha256)
+    bb(mut out, "  \"source_url\": ")
+    json_escape_into(mut out, spec.source_url)
+    bb(mut out, "\n}\n")
+    out
+}

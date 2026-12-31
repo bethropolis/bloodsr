@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BufU32 {
+    uint v[];
+};
+
+layout(push_constant, scalar) uniform SmokePushConstants {
+    uint64_t src0_ptr;
+    uint64_t src1_ptr;
+    uint64_t src2_ptr;
+    uint64_t dst_ptr;
+    uint64_t weight_ptr;
+    uint64_t bias_ptr;
+    uint64_t aux_ptr;
+    uint     width;
+    uint     height;
+} pc;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.width) return;
+    BufU32 dst = BufU32(pc.dst_ptr);
+    dst.v[i] = i * 3u + 1u;
+}

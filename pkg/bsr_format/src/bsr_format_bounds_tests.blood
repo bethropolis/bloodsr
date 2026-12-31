@@ -1,0 +1,403 @@
+namespace bsr_format
+
+priv fn put16(mut b: Vec<u8>, at: u64, v: u16) {
+    b[at] = (v & 0xFF).to_u8()
+    b[at + 1u64] = ((v >> 8) & 0xFF).to_u8()
+}
+
+priv fn put32(mut b: Vec<u8>, at: u64, v: u32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b[at + i] = ((v >> (i.to_u32() * 8u32)) & 0xFF).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn put64(mut b: Vec<u8>, at: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b[at + i] = ((v >> (i * 8u64)) & 0xFF).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn seal_crcs(mut b: Vec<u8>) {
+    let wcrc = crc32c(b[16384u64..32768u64])
+    put32(mut b, 56u64, wcrc)
+    let mcrc = crc32c(b[32768u64..32770u64])
+    put32(mut b, 76u64, mcrc)
+    put32(mut b, 36u64, 0u32)
+    let ccrc = crc32c(b[0u64..16384u64])
+    put32(mut b, 36u64, ccrc)
+}
+
+priv fn tiny_blob() -> Vec<u8> {
+    let b = Vec.filled<u8>(32770u64, 0u8)
+    put32(mut b, 0u64, 0x31525342u32)
+    put16(mut b, 4u64, 1u16)
+    put32(mut b, 60u64, 15u32) // required_features = FEATURE_ALL
+    b[10u64] = 2u8
+    b[11u64] = 3u8
+    b[12u64] = 3u8
+    b[13u64] = 8u8
+    b[14u64] = 4u8
+    put16(mut b, 16u64, 1u16) // slots
+    put16(mut b, 18u64, 0u16) // tensors
+    put16(mut b, 20u64, 0u16) // ops
+    put16(mut b, 22u64, 1u16) // phys
+    put32(mut b, 24u64, 128u32)
+    put32(mut b, 28u64, 144u32)
+    put32(mut b, 32u64, 144u32)
+    put64(mut b, 40u64, 16384u64)
+    put64(mut b, 48u64, 16384u64)
+    put64(mut b, 64u64, 32768u64)
+    put32(mut b, 72u64, 2u32)
+    // One valid RGBA8 input slot.
+    put16(mut b, 128u64, 0u16)
+    put16(mut b, 130u64, 4u16)
+    b[132u64] = 1u8
+    b[133u64] = 2u8
+    b[134u64] = 9u8
+    b[135u64] = 1u8
+    put16(mut b, 136u64, 0u16)
+    // "{}" metadata.
+    b[32768u64] = 123u8
+    b[32769u64] = 125u8
+    seal_crcs(mut b)
+    b
+}
+
+priv fn rejects(blob: [u8]) -> bool {
+    try { let _ = parse_model(blob)?; false } catch { _ => true }
+}
+
+test "Hardened parser accepts minimal valid blob and rejects truncations" {
+    let b = tiny_blob()
+    let m = parse_model(b.view_of())?
+    assert m.header.num_slots == 1u16
+    assert bsr_format.metadata_bytes(b.view_of(), m) is .Some(_)
+    assert rejects(b[0u64..127u64])
+    assert rejects(b[0u64..16383u64])
+    assert rejects(b[0u64..32767u64])
+    assert rejects(b[0u64..32768u64])
+}
+
+test "Hardened parser rejects overflowing/wrapping offsets and sizes" {
+    // Offsets/sizes near u64::MAX must fail via subtraction bounds checks, never wrap.
+    let a = tiny_blob()
+    put64(mut a, 40u64, 0xFFFF_FFFF_FFFF_F000u64)
+    assert rejects(a.view_of())
+
+    let b = tiny_blob()
+    put64(mut b, 48u64, 0xFFFF_FFFF_FFFF_F000u64)
+    assert rejects(b.view_of())
+
+    let c = tiny_blob()
+    put64(mut c, 64u64, 0xFFFF_FFFF_FFFF_F000u64)
+    assert rejects(c.view_of())
+
+    let d = tiny_blob()
+    put32(mut d, 72u64, 0xFFFF_FFFFu32) // metadata_size
+    assert rejects(d.view_of())
+
+    let e = tiny_blob()
+    put64(mut e, 64u64, 16384u64) // metadata overlaps weight slab
+    assert rejects(e.view_of())
+
+    let f = tiny_blob()
+    put32(mut f, 72u64, (8u64 * 1024u64 * 1024u64).to_u32()) // metadata size cap
+    assert rejects(f.view_of())
+}
+
+test "Hardened parser rejects malformed tables, slots, and CRCs" {
+    let a = tiny_blob()
+    put32(mut a, 24u64, 64u32) // slot table inside header
+    assert rejects(a.view_of())
+
+    let b = tiny_blob()
+    put16(mut b, 16u64, 65535u16) // huge slot table overlaps weight slab
+    assert rejects(b.view_of())
+
+    let c = tiny_blob()
+    put32(mut c, 32u64, 16385u32) // op table beyond weight slab
+    assert rejects(c.view_of())
+
+    let d = tiny_blob()
+    put16(mut d, 22u64, 33u16) // > MAX_PHYS_BUFFERS
+    assert rejects(d.view_of())
+
+    let e = tiny_blob()
+    e[36u64] = e[36u64] ^ 0x01u8 // control CRC corruption
+    assert rejects(e.view_of())
+
+    let f = tiny_blob()
+    f[16384u64] = 1u8 // weight CRC corruption
+    assert rejects(f.view_of())
+
+    let g = tiny_blob()
+    g[32768u64] = 123u8
+    g[32769u64] = 124u8 // metadata CRC corruption ("{|")
+    assert rejects(g.view_of())
+
+    // Slot validation (seal CRCs so only the intended field is invalid).
+    let h = tiny_blob()
+    put16(mut h, 128u64, 1u16) // slot_id mismatch
+    seal_crcs(mut h)
+    assert rejects(h.view_of())
+
+    let i = tiny_blob()
+    put16(mut i, 130u64, 0u16) // channels_padded == 0
+    seal_crcs(mut i)
+    assert rejects(i.view_of())
+
+    let j = tiny_blob()
+    put16(mut j, 136u64, 1u16) // alias_group >= num_phys_buffers
+    seal_crcs(mut j)
+    assert rejects(j.view_of())
+
+    let k = tiny_blob()
+    k[133u64] = 9u8 // invalid dtype
+    seal_crcs(mut k)
+    assert rejects(k.view_of())
+
+    let l = tiny_blob()
+    l[0u64] = 0u8 // bad magic
+    assert rejects(l.view_of())
+
+    let m = tiny_blob()
+    put16(mut m, 4u64, 2u16) // unsupported version
+    assert rejects(m.view_of())
+}
+
+
+test "Hardened parser validates feature mask, sub-slabs, and OpDesc fields" {
+    let a = tiny_blob()
+    put32(mut a, 60u64, 16u32) // unknown required_features bit
+    seal_crcs(mut a)
+    assert rejects(a.view_of())
+
+    let b = tiny_blob()
+    put32(mut b, 120u64, 1u32) // misaligned F16 sub-slab
+    seal_crcs(mut b)
+    assert rejects(b.view_of())
+
+    let c = tiny_blob()
+    put32(mut c, 120u64, 16384u32)
+    put32(mut c, 124u64, 1u32) // sub-slabs exceed Zone 1
+    seal_crcs(mut c)
+    assert rejects(c.view_of())
+
+    // Op with invalid pad_mode/stride is rejected (one op, zero tensors, two slots).
+    let d = tiny_blob()
+    put16(mut d, 16u64, 2u16)
+    put32(mut d, 28u64, 160u32)
+    put16(mut d, 20u64, 1u16)
+    put32(mut d, 32u64, 160u32)
+    // slot 1
+    put16(mut d, 144u64, 1u16)
+    put16(mut d, 146u64, 4u16)
+    d[148u64] = 1u8
+    d[149u64] = 0u8
+    d[150u64] = 0u8
+    d[151u64] = 1u8
+    put16(mut d, 152u64, 1u16)
+    put16(mut d, 22u64, 2u16)
+    // op 0: INPUT_PREPROCESS slot0 -> slot1, pad_mode invalid at 160+40
+    put16(mut d, 160u64, 5u16)
+    put16(mut d, 164u64, 0u16)
+    put16(mut d, 166u64, 0xFFFFu16)
+    put16(mut d, 168u64, 0xFFFFu16)
+    put16(mut d, 170u64, 1u16)
+    put16(mut d, 172u64, 0xFFFFu16)
+    put16(mut d, 174u64, 0xFFFFu16)
+    put16(mut d, 176u64, 0xFFFFu16)
+    put16(mut d, 178u64, 0xFFFFu16)
+    put16(mut d, 180u64, 3u16)
+    put16(mut d, 182u64, 3u16)
+    put16(mut d, 184u64, 4u16)
+    put16(mut d, 186u64, 4u16)
+    put16(mut d, 202u64, 1u16) // stride = 1
+    put16(mut d, 204u64, 1u16) // dilation = 1
+    put16(mut d, 206u64, 1u16) // groups = 1
+    d[160u64 + 40u64] = 0u8
+    seal_crcs(mut d)
+    let m = parse_model(d.view_of())?
+    assert m.ops.len() == 1u64
+    assert m.ops[0u64].stride == 1u16
+    d[160u64 + 40u64] = 9u8 // invalid pad_mode
+    seal_crcs(mut d)
+    assert rejects(d.view_of())
+}
+
+// Minimal semantically valid Conv3x3 O4 model:
+//   slots @128: 0 RGBA8 input (grp 0), 1 F16 4ch (grp 1), 2 F16 4ch output (grp 1)
+//   tensors @176: 0 F16 weight [O4, 288 B @0], 1 F32 bias [16 B @8192]
+//   ops @240: CONV3X3_DIRECT slot1 -> slot2, weight=0, bias=1
+priv fn conv_blob() -> Vec<u8> {
+    let b = tiny_blob()
+    put16(mut b, 16u64, 3u16) // slots
+    put16(mut b, 18u64, 2u16) // tensors
+    put16(mut b, 20u64, 1u16) // ops
+    put16(mut b, 22u64, 2u16) // phys
+    put32(mut b, 24u64, 128u32) // slot table
+    put32(mut b, 28u64, 176u32) // tensor table
+    put32(mut b, 32u64, 240u32) // op table
+    put32(mut b, 120u64, 8192u32) // f16_weights_size
+    put32(mut b, 124u64, 8192u32) // f32_params_size
+
+    // slot 1: F16 4ch, alias group 1
+    put16(mut b, 144u64, 1u16)
+    put16(mut b, 146u64, 4u16)
+    b[148u64] = 1u8
+    b[149u64] = 0u8 // DTYPE_F16
+    b[150u64] = 0u8
+    b[151u64] = 1u8
+    put16(mut b, 152u64, 1u16)
+    // slot 2: F16 4ch output, alias group 1
+    put16(mut b, 160u64, 2u16)
+    put16(mut b, 162u64, 4u16)
+    b[164u64] = 1u8
+    b[165u64] = 0u8
+    b[166u64] = 2u8 // SLOT_IS_OUTPUT
+    b[167u64] = 1u8
+    put16(mut b, 168u64, 1u16)
+
+    // tensor 0: F16 weight, offset 0, byte_size 288, layout O4
+    put64(mut b, 176u64, 0u64)
+    put32(mut b, 184u64, 288u32)
+    b[188u64] = 0u8 // DTYPE_F16
+    b[189u64] = 1u8 // LAYOUT_CONV3X3_O4_HW_I4_4I4O
+    b[190u64] = 4u8
+    // tensor 1: F32 bias, offset 8192, byte_size 16, layout VEC4_FP32
+    put64(mut b, 208u64, 8192u64)
+    put32(mut b, 216u64, 16u32)
+    b[220u64] = 1u8 // DTYPE_F32
+    b[221u64] = 0u8 // LAYOUT_VEC4_FP32
+    b[222u64] = 1u8
+
+    // op 0 @240: CONV3X3_DIRECT slot1 -> slot2, weight=0, bias=1
+    put16(mut b, 240u64, 1u16) // opcode
+    b[242u64] = 0u8 // act_kind
+    b[243u64] = 0u8 // epilogue_flags
+    put16(mut b, 244u64, 1u16) // in_slot0
+    put16(mut b, 246u64, 0xFFFFu16) // in_slot1
+    put16(mut b, 248u64, 0xFFFFu16) // in_slot2
+    put16(mut b, 250u64, 2u16) // out_slot
+    put16(mut b, 252u64, 0u16) // weight_tid
+    put16(mut b, 254u64, 1u16) // bias_tid
+    put16(mut b, 256u64, 0xFFFFu16) // aux_param_tid
+    put16(mut b, 258u64, 0xFFFFu16) // scratch_slot
+    put16(mut b, 260u64, 4u16) // in_c
+    put16(mut b, 262u64, 4u16) // out_c
+    put16(mut b, 264u64, 4u16) // in_c_pad
+    put16(mut b, 266u64, 4u16) // out_c_pad
+    put32(mut b, 268u64, 0u32) // barrier_wait_mask
+    put16(mut b, 272u64, 0u16) // shader_variant_id
+    put32(mut b, 276u64, 0u32) // alpha = 0.0
+    b[280u64] = 0u8 // pad_mode = ZERO
+    put16(mut b, 282u64, 1u16) // stride
+    put16(mut b, 284u64, 1u16) // dilation
+    put16(mut b, 286u64, 1u16) // groups
+    b[288u64] = 0u8 // input_fmt = F16_NHWC
+    put32(mut b, 292u64, 0x3F800000u32) // residual_scale = 1.0
+    seal_crcs(mut b)
+    b
+}
+
+test "Hardened parser validates op-to-tensor weight, bias and aux semantics" {
+    let base = conv_blob()
+    let m = parse_model(base.view_of())?
+    assert m.ops.len() == 1u64
+    assert m.ops[0u64].weight_tid == 0u16
+    assert m.ops[0u64].bias_tid == 1u16
+
+    // Truncated weight tensor for op dims (4*9*4*2 = 288 bytes minimum).
+    let a = conv_blob()
+    put32(mut a, 184u64, 8u32)
+    seal_crcs(mut a)
+    assert rejects(a.view_of())
+
+    // Mismatched weight layout (CONV1X1 layout on a CONV3X3_DIRECT op).
+    let b = conv_blob()
+    b[189u64] = 3u8 // LAYOUT_CONV1X1_O4_I4_4I4O
+    seal_crcs(mut b)
+    assert rejects(b.view_of())
+
+    // O8 layout requires out_c_pad % 8 == 0.
+    let c = conv_blob()
+    c[189u64] = 2u8 // LAYOUT_CONV3X3_O8_HW_I4_4I8O (4 % 8 != 0)
+    seal_crcs(mut c)
+    assert rejects(c.view_of())
+
+    // ACT_PRELU without aux_param_tid is rejected; a valid F32 aux tensor is accepted.
+    let d = conv_blob()
+    d[242u64] = 1u8 // ACT_PRELU
+    seal_crcs(mut d)
+    assert rejects(d.view_of())
+    let e = conv_blob()
+    e[242u64] = 1u8 // ACT_PRELU
+    put16(mut e, 256u64, 1u16) // aux_param_tid = tensor 1 (F32, 16 B)
+    seal_crcs(mut e)
+    let me = parse_model(e.view_of())?
+    assert me.ops[0u64].aux_param_tid == 1u16
+
+    // Bias tensor must be F32/VEC4 and large enough for out_c_pad (4*4 = 16 B).
+    let f = conv_blob()
+    put32(mut f, 216u64, 12u32)
+    seal_crcs(mut f)
+    assert rejects(f.view_of())
+    let g = conv_blob()
+    g[220u64] = 0u8 // bias dtype F16
+    seal_crcs(mut g)
+    assert rejects(g.view_of())
+}
+
+test "Hardened parser validates epilogue slots and Winograd scratch slots" {
+    // EPI_ADD_SRC1 (including WINOGRAD output) requires in_slot1 != NONE_ID.
+    let a = conv_blob()
+    a[243u64] = 1u8 // EPI_ADD_SRC1
+    seal_crcs(mut a)
+    assert rejects(a.view_of())
+
+    // Matching in_slot1 with the same channels_padded is accepted.
+    let b = conv_blob()
+    b[243u64] = 1u8 // EPI_ADD_SRC1
+    put16(mut b, 246u64, 1u16) // in_slot1 = slot 1 (4ch)
+    seal_crcs(mut b)
+    let mb = parse_model(b.view_of())?
+    assert mb.ops[0u64].in_slot1 == 1u16
+
+    // Mismatched channels_padded between in_slot1 and out_slot is rejected.
+    let c = conv_blob()
+    c[243u64] = 1u8
+    put16(mut c, 162u64, 8u16) // out slot 8ch, in_slot1 still 4ch
+    put16(mut c, 246u64, 1u16)
+    seal_crcs(mut c)
+    assert rejects(c.view_of())
+
+    // EPI_ADD_NEAREST2X_INPUT is only valid on the tail op.
+    let d = conv_blob()
+    d[243u64] = 8u8 // EPI_ADD_NEAREST2X_INPUT on CONV3X3_DIRECT
+    seal_crcs(mut d)
+    assert rejects(d.view_of())
+
+    // Winograd without a WINOGRAD_WS scratch slot is rejected.
+    let e = conv_blob()
+    put16(mut e, 240u64, 2u16) // OP_CONV3X3_WINOGRAD_F2X2
+    put32(mut e, 184u64, 512u32) // 16 * 4 * 4 * 2
+    e[189u64] = 4u8 // LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O
+    put16(mut e, 258u64, 1u16) // scratch_slot = slot 1 (no SLOT_WINOGRAD_WS)
+    put16(mut e, 244u64, 1u16) // in_slot0 = slot 1
+    seal_crcs(mut e)
+    assert rejects(e.view_of())
+    let f = conv_blob()
+    put16(mut f, 240u64, 2u16)
+    put32(mut f, 184u64, 512u32)
+    f[189u64] = 4u8
+    f[150u64] = 4u8 // slot 1 flags = SLOT_WINOGRAD_WS
+    put16(mut f, 258u64, 1u16)
+    put16(mut f, 244u64, 1u16)
+    seal_crcs(mut f)
+    let mf = parse_model(f.view_of())?
+    assert mf.ops[0u64].scratch_slot == 1u16
+}

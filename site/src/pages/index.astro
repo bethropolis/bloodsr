@@ -1,0 +1,19 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import Hero from "../components/Hero.astro";
+import DemoCompare from "../components/DemoCompare.astro";
+import BsrInspector from "../components/BsrInspector.astro";
+import BenchTables from "../components/BenchTables.astro";
+import ArchGrid from "../components/ArchGrid.astro";
+---
+
+<BaseLayout
+  title="BloodSR Lab — Tiny Native Super-Resolution + CourSPAN 2×"
+  description="Standalone 2× RGB super-resolution engine in Blood with Vulkan, WebGPU/WASM, a C ABI, .bsr v1 format, and the MIT CourSPAN 2× demo model."
+>
+  <Hero />
+  <DemoCompare />
+  <BsrInspector />
+  <BenchTables />
+  <ArchGrid />
+</BaseLayout>

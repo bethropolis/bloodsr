@@ -1,0 +1,479 @@
+namespace bsr_webgpu_wasm
+
+// Core WebAssembly ABI for `@bloodsr/web`: model validation, Zone 2 metadata, backend-neutral
+// plan JSON (for the WebGPU host), and CPU FP32 fallback. Pure Blood, no FFI, no host I/O.
+
+const ERR_PARSE: i32 = -1i32
+const ERR_METADATA: i32 = -2i32
+const ERR_BAD_SHAPE: i32 = -3i32
+const ERR_UNSUPPORTED: i32 = -4i32
+const ERR_BUDGET: i32 = -5i32
+const ERR_OVERFLOW: i32 = -6i32
+const ERR_OUTPUT_SMALL: i32 = -7i32
+const ERR_CPU: i32 = -8i32
+
+priv fn backend_from_u32(v: u32) -> bsr_plan.Backend {
+    if v == 1u32 { .Cpu }
+    else if v == 2u32 { .Vulkan }
+    else if v == 3u32 { .WebGpu }
+    else { .Auto }
+}
+
+priv fn kernel_from_u32(v: u32) -> bsr_plan.KernelPref {
+    if v == 1u32 { .O4 }
+    else if v == 2u32 { .O4Shared }
+    else if v == 3u32 { .O8 }
+    else if v == 4u32 { .Winograd }
+    else { .Auto }
+}
+
+priv fn precision_from_u32(v: u32) -> bsr_plan.Precision {
+    if v == 1u32 { .F32 } else { .F16 }
+}
+
+priv fn alpha_from_u32(v: u32) -> bsr_plan.AlphaPolicy {
+    if v == 1u32 { .Preserve } else { .Opaque }
+}
+
+priv fn shader_name(kind: bsr_plan.ShaderKind) -> str {
+    if kind is .InputPreprocess { return "input_preprocess" }
+    if kind is .Conv3x3O4 { return "conv3x3_o4" }
+    if kind is .Conv3x3O4Shared { return "conv3x3_o4_shared" }
+    if kind is .Conv3x3O8 { return "conv3x3_o8" }
+    if kind is .Conv1x1 { return "conv1x1" }
+    if kind is .TailPixShuffle2x { return "tail_pixshuffle2x" }
+    if kind is .WinogradInput { return "winograd_input" }
+    if kind is .WinogradGemm { return "winograd_gemm" }
+    "winograd_output"
+}
+
+priv fn backend_name(b: bsr_plan.Backend) -> str {
+    if b is .Cpu { return "cpu" }
+    if b is .Vulkan { return "vulkan" }
+    if b is .WebGpu { return "webgpu" }
+    "auto"
+}
+
+priv fn precision_name(p: bsr_plan.Precision) -> str {
+    if p is .F32 { return "f32" } else { "f16" }
+}
+
+priv fn kernel_name(k: bsr_plan.KernelPref) -> str {
+    if k is .O4 { return "o4" }
+    if k is .O4Shared { return "o4_shared" }
+    if k is .O8 { return "o8" }
+    if k is .Winograd { return "winograd" }
+    "auto"
+}
+
+priv fn alpha_name(a: bsr_plan.AlphaPolicy) -> str {
+    if a is .Preserve { return "preserve" } else { "opaque" }
+}
+
+priv fn push_str_field(mut s: str, key: str, val: str) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":\"")
+    s.push(val)
+    s.push("\"")
+}
+
+priv fn push_u64_field(mut s: str, key: str, val: u64) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":")
+    s.push_u64(val)
+}
+
+priv fn push_u32_field(mut s: str, key: str, val: u32) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":")
+    s.push_u64(val.to_u64())
+}
+
+priv fn push_i32_field(mut s: str, key: str, val: i32) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":")
+    s.push_i64(val.to_i64())
+}
+
+priv fn push_off_field(mut s: str, key: str, val: u64) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":")
+    if val == bsr_plan.NULL_OFFSET {
+        s.push("-1")
+    } else {
+        s.push_u64(val)
+    }
+}
+
+priv fn push_bool_field(mut s: str, key: str, val: bool) {
+    s.push("\"")
+    s.push(key)
+    s.push("\":")
+    if val { s.push("true") } else { s.push("false") }
+}
+
+priv fn copy_out(s: str, mut out: [u8]) -> i32 {
+    let n = s.len()
+    let cap = out.len()
+    let limit = if n < cap { n } else { cap }
+    let i: u64 = 0u64
+    while i < limit {
+        out[i] = s.byte(i)
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+@export("bsr_wasm_abi_version")
+pub fn abi_version() -> u32 {
+    1u32
+}
+
+@export("bsr_wasm_validate")
+pub fn validate(blob: [u8]) -> i32 {
+    let parsed: Option<bsr_format.BsrModel> = try {
+        Option.Some(bsr_format.parse_model(blob)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(model) = parsed else { return ERR_PARSE }
+    let meta: Option<bsr_plan.ModelMetadata> = try {
+        Option.Some(bsr_plan.get_model_metadata_parsed(blob, model)?)
+    } catch {
+        _ => Option.None
+    }
+    if meta is .None { return ERR_METADATA }
+    0i32
+}
+
+@export("bsr_wasm_model_metadata")
+pub fn model_metadata(blob: [u8], mut out: [u8]) -> i32 {
+    let md: Option<bsr_plan.ModelMetadata> = try {
+        Option.Some(bsr_plan.get_model_metadata(blob)?)
+    } catch {
+        err => {
+            let _ = err
+            return ERR_METADATA
+        }
+    }
+    let .Some(m) = md else { return ERR_METADATA }
+    copy_out(m.raw_json, mut out)
+}
+
+@export("bsr_wasm_plan")
+pub fn plan_json(
+    blob: [u8],
+    width: u32,
+    height: u32,
+    backend: u32,
+    kernel_pref: u32,
+    precision: u32,
+    tile_size: u32,
+    vram_budget: u64,
+    zero_copy: u32,
+    alpha_policy: u32,
+    mut out: [u8],
+) -> i32 {
+    let parsed: Option<bsr_format.BsrModel> = try {
+        Option.Some(bsr_format.parse_model(blob)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(model) = parsed else { return ERR_PARSE }
+    let md: Option<bsr_plan.ModelMetadata> = try {
+        Option.Some(bsr_plan.get_model_metadata_parsed(blob, model)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(metadata) = md else { return ERR_METADATA }
+
+    let cfg = bsr_plan.BloodsrConfig {
+        backend: backend_from_u32(backend),
+        kernel_pref: kernel_from_u32(kernel_pref),
+        precision: precision_from_u32(precision),
+        tile_size: tile_size,
+        vram_budget_bytes: vram_budget,
+        zero_copy_weights: zero_copy != 0u32,
+        alpha_policy: alpha_from_u32(alpha_policy),
+        progress: Option.None,
+    }
+    let planned: Option<bsr_plan.DispatchSchedule> = try {
+        Option.Some(bsr_plan.plan_dispatch(model, cfg, width, height)?)
+    } catch {
+        err => {
+            match err {
+                .ParseFailed => return ERR_PARSE,
+                .BadShape => return ERR_BAD_SHAPE,
+                .UnsupportedOpcode { .. } => return ERR_UNSUPPORTED,
+                .UnsupportedLayout { .. } => return ERR_UNSUPPORTED,
+                .BudgetExceeded => return ERR_BUDGET,
+                .ArithmeticOverflow => return ERR_OVERFLOW,
+            }
+        }
+    }
+    let .Some(sch) = planned else { return ERR_BAD_SHAPE }
+    let h = model.header
+
+    let s = ""
+    s.push("{\"abi_version\":1,\"format\":\"bsr1\",\"model\":{")
+    push_u32_field(mut s, "arch_id", h.arch_id.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "scale", h.scale.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "flags", h.flags.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "in_channels", h.in_channels.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "out_channels", h.out_channels.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "recommended_halo_px", h.recommended_halo_px.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "tile_align_px", h.tile_align_px.to_u32())
+    s.push(",")
+    push_u32_field(mut s, "num_phys_buffers", h.num_phys_buffers.to_u32())
+    s.push(",")
+    push_u64_field(mut s, "weight_slab_offset", h.weight_slab_offset)
+    s.push(",")
+    push_u64_field(mut s, "weight_slab_size", h.weight_slab_size)
+    s.push(",")
+    push_u64_field(mut s, "metadata_offset", h.metadata_offset)
+    s.push(",")
+    push_u32_field(mut s, "metadata_size", h.metadata_size)
+    s.push(",")
+    push_u32_field(mut s, "required_features", h.required_features)
+    s.push(",")
+    push_u32_field(mut s, "f16_weights_size", h.f16_weights_size)
+    s.push(",")
+    push_u32_field(mut s, "f32_params_size", h.f32_params_size)
+    s.push(",")
+    s.push("\"in_mean\":[")
+    s.push_f32_shortest(h.in_mean_r)
+    s.push(",")
+    s.push_f32_shortest(h.in_mean_g)
+    s.push(",")
+    s.push_f32_shortest(h.in_mean_b)
+    s.push(",0.0],")
+    s.push("\"in_scale\":")
+    s.push_f32_shortest(h.in_scale)
+    s.push(",\"out_mean\":[")
+    s.push_f32_shortest(h.out_mean_r)
+    s.push(",")
+    s.push_f32_shortest(h.out_mean_g)
+    s.push(",")
+    s.push_f32_shortest(h.out_mean_b)
+    s.push(",0.0],")
+    s.push("\"out_scale\":")
+    s.push_f32_shortest(h.out_scale)
+    s.push(",\"metadata\":")
+    s.push(metadata.raw_json)
+    s.push("},\"config\":{")
+    push_str_field(mut s, "backend", backend_name(sch.backend))
+    s.push(",")
+    push_str_field(mut s, "kernel_pref", kernel_name(sch.kernel_pref))
+    s.push(",")
+    push_str_field(mut s, "precision", precision_name(sch.precision))
+    s.push(",")
+    push_str_field(mut s, "alpha_policy", alpha_name(sch.alpha_policy))
+    s.push(",")
+    push_bool_field(mut s, "zero_copy_weights", sch.zero_copy_weights)
+    s.push("},\"image\":{")
+    push_u32_field(mut s, "width", sch.width)
+    s.push(",")
+    push_u32_field(mut s, "height", sch.height)
+    s.push(",")
+    push_u32_field(mut s, "out_width", sch.out_width)
+    s.push(",")
+    push_u32_field(mut s, "out_height", sch.out_height)
+    s.push(",")
+    push_u32_field(mut s, "effective_tile_px", sch.effective_tile_px)
+    s.push(",")
+    push_u32_field(mut s, "tile_max_w", sch.tile_max_w)
+    s.push(",")
+    push_u32_field(mut s, "tile_max_h", sch.tile_max_h)
+    s.push(",")
+    push_bool_field(mut s, "budget_shrunk", sch.budget_shrunk)
+    s.push("},")
+    push_u64_field(mut s, "arena_total_bytes", sch.arena_total_bytes)
+    s.push(",")
+    push_u64_field(mut s, "weight_slab_bytes", sch.weight_slab_bytes)
+    s.push(",")
+    push_u64_field(mut s, "total_vram_bytes", sch.total_vram_bytes)
+    s.push(",\"alias_offsets\":[")
+    let ai: u64 = 0u64
+    while ai < sch.alias_offsets.len() {
+        if ai > 0u64 { s.push(",") }
+        s.push_u64(sch.alias_offsets[ai])
+        ai += 1u64
+    }
+    s.push("],\"slots\":[")
+    let si: u64 = 0u64
+    while si < sch.slot_sizes.len() {
+        let ps = sch.slot_sizes[si]
+        if si > 0u64 { s.push(",") }
+        s.push("{")
+        push_u32_field(mut s, "id", ps.slot_id.to_u32())
+        s.push(",")
+        push_u32_field(mut s, "alias_group", ps.alias_group.to_u32())
+        s.push(",")
+        push_u32_field(mut s, "flags", ps.flags.to_u32())
+        s.push(",")
+        push_u32_field(mut s, "dtype", ps.dtype.to_u32())
+        s.push(",")
+        push_u64_field(mut s, "offset", ps.byte_offset)
+        s.push(",")
+        push_u64_field(mut s, "byte_size", ps.byte_size)
+        s.push("}")
+        si += 1u64
+    }
+    s.push("],\"tiles\":[")
+    let ti: u64 = 0u64
+    while ti < sch.tiles.len() {
+        let t = sch.tiles[ti]
+        if ti > 0u64 { s.push(",") }
+        s.push("{")
+        push_u32_field(mut s, "in_x", t.in_x)
+        s.push(",")
+        push_u32_field(mut s, "in_y", t.in_y)
+        s.push(",")
+        push_u32_field(mut s, "in_w", t.in_w)
+        s.push(",")
+        push_u32_field(mut s, "in_h", t.in_h)
+        s.push(",")
+        push_u32_field(mut s, "valid_x_off", t.valid_x_off)
+        s.push(",")
+        push_u32_field(mut s, "valid_y_off", t.valid_y_off)
+        s.push(",")
+        push_u32_field(mut s, "valid_w", t.valid_w)
+        s.push(",")
+        push_u32_field(mut s, "valid_h", t.valid_h)
+        s.push(",")
+        push_u32_field(mut s, "dst_x", t.dst_x)
+        s.push(",")
+        push_u32_field(mut s, "dst_y", t.dst_y)
+        s.push("}")
+        ti += 1u64
+    }
+    s.push("],\"ops\":[")
+    let oi: u64 = 0u64
+    while oi < sch.ops.len() {
+        let pd = sch.ops[oi]
+        if oi > 0u64 { s.push(",") }
+        s.push("{")
+        push_u32_field(mut s, "logical_op", pd.logical_op)
+        s.push(",")
+        push_u32_field(mut s, "stage", pd.stage.to_u32())
+        s.push(",")
+        push_str_field(mut s, "shader", shader_name(pd.shader))
+        s.push(",")
+        push_off_field(mut s, "src0", pd.src0_offset)
+        s.push(",")
+        push_off_field(mut s, "src1", pd.src1_offset)
+        s.push(",")
+        push_off_field(mut s, "src2", pd.src2_offset)
+        s.push(",")
+        push_off_field(mut s, "dst", pd.dst_offset)
+        s.push(",")
+        push_off_field(mut s, "weight", pd.weight_offset)
+        s.push(",")
+        push_off_field(mut s, "bias", pd.bias_offset)
+        s.push(",")
+        push_off_field(mut s, "aux", pd.aux_offset)
+        s.push(",")
+        push_u32_field(mut s, "in_c4", pd.in_c4)
+        s.push(",")
+        push_u32_field(mut s, "out_c4", pd.out_c4)
+        s.push(",")
+        push_u32_field(mut s, "act_kind", pd.act_kind)
+        s.push(",")
+        push_u32_field(mut s, "epilogue_flags", pd.epilogue_flags)
+        s.push(",")
+        push_u32_field(mut s, "alpha_bits", pd.alpha_bits)
+        s.push(",")
+        push_u32_field(mut s, "gx", pd.group_x)
+        s.push(",")
+        push_u32_field(mut s, "gy", pd.group_y)
+        s.push(",")
+        push_u32_field(mut s, "gz", pd.group_z)
+        s.push(",")
+        push_bool_field(mut s, "barrier", pd.barrier_before)
+        s.push(",")
+        push_u32_field(mut s, "width", pd.width)
+        s.push(",")
+        push_u32_field(mut s, "height", pd.height)
+        s.push("}")
+        oi += 1u64
+    }
+    s.push("]}")
+    copy_out(s, mut out)
+}
+
+@export("bsr_wasm_cpu_upscale_rgba8")
+pub fn cpu_upscale_rgba8(
+    blob: [u8],
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    alpha_policy: u32,
+    mut out: [u8],
+) -> i32 {
+    if width == 0u32 || height == 0u32 { return ERR_BAD_SHAPE }
+    let parsed: Option<bsr_format.BsrModel> = try {
+        Option.Some(bsr_format.parse_model(blob)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(model) = parsed else { return ERR_PARSE }
+    let scale = model.header.scale.to_u64()
+    if scale == 0u64 { return ERR_BAD_SHAPE }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if rgba.len() < w * h * 4u64 { return ERR_BAD_SHAPE }
+    let out_w = w * scale
+    let out_h = h * scale
+    let need = out_w * out_h * 4u64
+    if need > 0x7FFF_FFFFu64 { return ERR_OVERFLOW }
+    if out.len() == 0u64 { return need.to_i32() }
+    if out.len() < need { return ERR_OUTPUT_SMALL }
+
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(w * h * 3u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        rgb.push(rgba[i * 4u64])
+        rgb.push(rgba[i * 4u64 + 1u64])
+        rgb.push(rgba[i * 4u64 + 2u64])
+        i += 1u64
+    }
+    let result: Option<Vec<u8>> = try {
+        Option.Some(bsr_cpu.run_rgba8(model, blob, rgb.view_of(), width, height)?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(res) = result else { return ERR_CPU }
+    if res.len() < need { return ERR_CPU }
+    let preserve = alpha_policy == 1u32
+    let oy: u64 = 0u64
+    while oy < out_h {
+        let ox: u64 = 0u64
+        while ox < out_w {
+            let di = (oy * out_w + ox) * 4u64
+            out[di] = res[di]
+            out[di + 1u64] = res[di + 1u64]
+            out[di + 2u64] = res[di + 2u64]
+            if preserve {
+                let sy = oy / scale
+                let sx = ox / scale
+                out[di + 3u64] = rgba[(sy * w + sx) * 4u64 + 3u64]
+            } else {
+                out[di + 3u64] = 255u8
+            }
+            ox += 1u64
+        }
+        oy += 1u64
+    }
+    need.to_i32()
+}

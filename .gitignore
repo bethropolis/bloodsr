@@ -1,0 +1,58 @@
+# Build outputs & binaries
+target/
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.apk
+*.jks
+*.spv
+
+# JS / Web / Astro generated outputs
+**/node_modules/
+site/dist/
+site/.astro/
+site/public/sdk/
+sdk/web/dist/
+sdk/web/wasm/
+*.tsbuildinfo
+
+# Python
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local data, outputs & third-party weights
+assets/checkpoints/
+assets/covers/
+assets/golden/
+assets/golden_bench/
+assets/out/
+assets/models/*.bsr
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.npy
+*.ppm
+*.raw.spv
+
+# OS / Editor / Env
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.swp
+.vscode/
+.idea/
+
+# Explicitly track only intentional tiny test fixtures and distributable MIT demo models
+!sdk/c_abi/fixtures/bloodsr-synthetic-2x.bsr
+!tools/bsr_convert/fixtures/bsr_v1_roundtrip.bsr
+!site/public/models/bloodsr-synthetic-2x.bsr
+!site/public/models/courspan_32ch_4b_2tap_s2.bsr

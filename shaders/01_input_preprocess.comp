@@ -1,0 +1,27 @@
+#version 460
+#include "common.glsl"
+
+// Converts raw RGBA8 input image -> NHWC f16vec4 [H, W, 4]
+// Applies border-exact (px - in_mean) * in_scale (stored in bias_ptr[0] and bias_ptr[1].x).
+// Dispatch: ceil(W/8), ceil(H/8), 1
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    uint idx = y * pc.width + x;
+    BufU32 in_rgba = BufU32(pc.src0_ptr);
+    BufF16Vec4 out_feat = BufF16Vec4(pc.dst_ptr);
+
+    vec4 px = unpack_rgba8(in_rgba.v[idx]);
+    if (pc.bias_ptr != 0ul) {
+        BufF32Vec4 norm = BufF32Vec4(pc.bias_ptr);
+        vec4 in_mean = norm.v[0];
+        float in_scale = norm.v[1].x;
+        px = (px - in_mean) * in_scale;
+    }
+    px.a = 0.0; // 4th padded channel MUST be zero so conv_1 never leaks alpha into RGB
+    out_feat.v[idx] = f16vec4(px);
+}

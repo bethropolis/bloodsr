@@ -1,0 +1,62 @@
+#version 460
+#include "common.glsl"
+
+// Winograd F(2x2, 3x3) stage 1: input transform V = B^T d B.
+// Workspace layout: tile-major [tile][16_uv][IN_C4] f16vec4, tile = ty * TW + tx,
+// TW = ceil(width/2), TH = ceil(height/2). Uses FP32 math from FP16 inputs, stores FP16 V.
+// Dispatch: ceil(TW * IN_C4 / 64), TH, 1 (local_size_x=64)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint lx = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    uint TW = (pc.width + 1u) / 2u;
+    uint TH = (pc.height + 1u) / 2u;
+    if (ty >= TH || lx >= TW * IN_C4) return;
+    uint tx = lx / IN_C4;
+    uint c4 = lx % IN_C4;
+    if (tx >= TW) return;
+
+    BufF16Vec4 src = BufF16Vec4(pc.src0_ptr);
+    BufF16Vec4 ws  = BufF16Vec4(pc.dst_ptr);
+    int W = int(pc.width);
+    int H = int(pc.height);
+
+    vec4 d[4][4];
+    int x0 = int(tx) * 2 - 1;
+    int y0 = int(ty) * 2 - 1;
+    for (uint r = 0u; r < 4u; ++r) {
+        int iy = y0 + int(r);
+        bool y_ok = (iy >= 0 && iy < H);
+        for (uint c = 0u; c < 4u; ++c) {
+            int ix = x0 + int(c);
+            if (y_ok && ix >= 0 && ix < W) {
+                d[r][c] = vec4(src.v[(uint(iy) * pc.width + uint(ix)) * IN_C4 + c4]);
+            } else {
+                d[r][c] = vec4(0.0);
+            }
+        }
+    }
+
+    // t = B^T * d (rows)
+    vec4 t[4][4];
+    for (uint j = 0u; j < 4u; ++j) {
+        t[0][j] = d[0][j] - d[2][j];
+        t[1][j] = d[1][j] + d[2][j];
+        t[2][j] = d[2][j] - d[1][j];
+        t[3][j] = d[1][j] - d[3][j];
+    }
+
+    uint tile = ty * TW + tx;
+    uint base = (tile * 16u) * IN_C4 + c4;
+    for (uint i = 0u; i < 4u; ++i) {
+        vec4 v0 = t[i][0] - t[i][2];
+        vec4 v1 = t[i][1] + t[i][2];
+        vec4 v2 = t[i][2] - t[i][1];
+        vec4 v3 = t[i][1] - t[i][3];
+        ws.v[base + (i * 4u + 0u) * IN_C4] = f16vec4(v0);
+        ws.v[base + (i * 4u + 1u) * IN_C4] = f16vec4(v1);
+        ws.v[base + (i * 4u + 2u) * IN_C4] = f16vec4(v2);
+        ws.v[base + (i * 4u + 3u) * IN_C4] = f16vec4(v3);
+    }
+}

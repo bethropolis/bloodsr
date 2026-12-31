@@ -1,0 +1,113 @@
+namespace bsr_convert.common
+
+// Shared value types and little-endian helpers for the native converter.
+
+pub const DTYPE_F32: u8 = 0u8
+pub const DTYPE_F16: u8 = 1u8
+pub const DTYPE_BF16: u8 = 2u8
+pub const DTYPE_F64: u8 = 3u8
+
+pub struct ConvertError {
+    pub message: str,
+}
+
+pub struct Tensor {
+    pub name: str,
+    pub dtype: u8,
+    pub rank: u64,
+    pub shape: [u64; 4],
+    pub data: Vec<f32>,
+}
+
+pub fn dtype_name(dt: u8) -> str {
+    if dt == DTYPE_F32 { return "float32" }
+    if dt == DTYPE_F16 { return "float16" }
+    if dt == DTYPE_BF16 { return "bfloat16" }
+    if dt == DTYPE_F64 { return "float64" }
+    "unknown"
+}
+
+pub fn rd_u16(b: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(b, off)
+}
+
+pub fn rd_u32(b: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(b, off)
+}
+
+pub fn rd_u64(b: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(b, off)
+}
+
+pub fn rd_f32(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(b, off))
+}
+
+pub fn rd_f64(b: [u8], off: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(b, off))
+}
+
+pub fn wr_u16(mut b: [u8], off: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut b, off, v)
+}
+
+pub fn wr_u32(mut b: [u8], off: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut b, off, v)
+}
+
+pub fn wr_u64(mut b: [u8], off: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut b, off, v)
+}
+
+pub fn wr_f32(mut b: [u8], off: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut b, off, std.f32.to_bits(v))
+}
+
+pub fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let s = ""
+    std.enc.push_hex(mut s, bytes, bytes.len())
+    s
+}
+
+pub fn find_tensor(tensors: Vec<Tensor>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tensors.len() {
+        if tensors[i].name == name {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn tensor_shape_text(t: Tensor) -> str {
+    let s = "("
+    let i: u64 = 0u64
+    while i < t.rank {
+        if i > 0u64 { s.push(", ") }
+        std.text.push_u64(mut s, t.shape[i])
+        i += 1u64
+    }
+    s.push(")")
+    s
+}
+
+pub fn numel_from_shape(shape: [u64; 4], rank: u64) -> u64 {
+    let n: u64 = 1u64
+    let i: u64 = 0u64
+    while i < rank {
+        n = n * shape[i]
+        i += 1u64
+    }
+    n
+}

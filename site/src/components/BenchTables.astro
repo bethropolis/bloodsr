@@ -1,0 +1,130 @@
+---
+import { courspanRows, hardwareRows, sizeRows, sizes, verificationRows } from "../data/metrics";
+
+const sizeLimitBytes = 1024 * 1024;
+const libBytes = sizes.androidLib.bytes;
+const libPct = Math.min(100, (libBytes / sizeLimitBytes) * 100);
+---
+
+<section id="benchmarks">
+  <div class="sec-head">
+    <h2>03 / Verified Parity, Latency &amp; Sizes</h2>
+    <span class="sec-note">Host Vulkan reference only &middot; physical phone measurements pending</span>
+  </div>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th>
+          <th class="num">Train steps</th>
+          <th class="num">.bsr size</th>
+          <th class="num">Host warm median</th>
+          <th class="num">Activation arena</th>
+          <th class="num">Total VRAM</th>
+          <th class="num">Phys buffers</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          courspanRows.map((row) => (
+            <tr>
+              <td>{row.variant}</td>
+              <td class="num dim">{row.steps}</td>
+              <td class={`num${row.highlight ? " hi" : ""}`}>{row.bsrSize}</td>
+              <td class={`num${row.highlight ? " hi" : ""}`}>{row.warmMedian}</td>
+              <td class="num dim">{row.arena}</td>
+              <td class="num dim">{row.vram}</td>
+              <td class="num dim">{row.physBuffers}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+  <p class="footnote">
+    Host Vulkan reference: 225&times;298 → 450&times;596 input, 3-trial median of 10 timed runs
+    after 5 warmup runs, FP16 storage with FP32 accumulation. These are desktop host
+    numbers, not phone-GPU claims. CourSPAN models are MIT and published at
+    <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>.
+  </p>
+
+  <div class="tbl-wrap" style="margin-top:32px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Verification check</th>
+          <th class="num">Result</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          verificationRows.map((row) => (
+            <tr>
+              <td>{row.target}</td>
+              <td class={`num${row.highlight ? " hi" : row.dim ? " dim" : ""}`}>{row.result}</td>
+              <td class="dim">{row.notes}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tbl-wrap" style="margin-top:32px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Artifact</th>
+          <th class="num">Raw</th>
+          <th class="num">Gzip / Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          sizeRows.map((row) => (
+            <tr>
+              <td>{row.artifact}</td>
+              <td class={`num${row.highlight ? " hi" : ""}`}>{row.raw}</td>
+              <td class={`num${row.highlight ? " hi" : " dim"}`}>{row.status}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+
+  <div class="size-meter" role="img" aria-label={`${sizes.androidLib.path} is ${sizes.androidLib.label} of the 1,024 KiB target`}>
+    <div class="size-meter-head">
+      <span>libbloodsr.so (Android ARM64, stripped)</span>
+      <span>{sizes.androidLib.label} / 1,024 KiB &middot; {libPct.toFixed(1)}%</span>
+    </div>
+    <div class="size-meter-track">
+      <div class="size-meter-fill" style={`width: ${libPct.toFixed(1)}%`}></div>
+    </div>
+  </div>
+
+  <div class="tbl-wrap" style="margin-top:32px;">
+    <table>
+      <thead>
+        <tr>
+          <th>Hardware Path</th>
+          <th>Environment</th>
+          <th class="num">Evidence Scope</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          hardwareRows.map((row) => (
+            <tr>
+              <td>{row.path}</td>
+              <td class={row.pending ? "pending" : "dim"}>{row.scope}</td>
+              <td class={`num ${row.pending ? "pending" : "dim"}`}>{row.use}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+</section>

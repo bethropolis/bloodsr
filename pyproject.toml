@@ -1,0 +1,27 @@
+[project]
+name = "bloodsr-lab-tools"
+version = "0.1.0"
+description = "Offline dev-time tools for BloodSR Lab (checkpoint inspection, .bsr conversion, parity verification). Not shipped on device."
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+# Offline parity / reference tooling only. Day-to-day conversion uses the native
+# Blood CLI `app/bsr_convert` and needs no Python packages at all.
+parity = [
+    "torch>=2.5",
+    "torchvision>=0.29",
+    "spandrel>=0.4",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }

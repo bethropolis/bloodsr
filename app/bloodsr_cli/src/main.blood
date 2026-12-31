@@ -1,0 +1,729 @@
+namespace bloodsr_cli
+
+priv fn arg_at(i: u64) -> str needs { std.sys.Env } {
+    std.sys.Env.arg(i) ?? ""
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(data: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < data.len() {
+        if data[p] == 35u8 {
+            p += 1u64
+            while p < data.len() && data[p] != 10u8 { p += 1u64 }
+            if p < data.len() { p += 1u64 }
+        } else if is_ws(data[p]) {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn next_token(data: [u8], pos: u64) -> (u64, u64) fails { std.Malformed } {
+    let p = skip_ws(data, pos)
+    if p >= data.len() { fail std.Malformed { at: 0u64 } }
+    let q = p
+    while q < data.len() && data[q] != 35u8 && !is_ws(data[q]) {
+        q += 1u64
+    }
+    if q == p { fail std.Malformed { at: 0u64 } }
+    (p, q)
+}
+
+priv fn parse_ppm(data: [u8]) -> (u32, u32, u64) fails { std.Malformed, std.Overflow } {
+    let (t0, p) = next_token(data, 0u64)?
+    if p - t0 < 2u64 || data[t0] != 80u8 || data[t0 + 1u64] != 54u8 { fail std.Malformed { at: 0u64 } }
+    let (ws, wend) = next_token(data, p)?
+    let (hs, hend) = next_token(data, wend)?
+    let (ms, mend) = next_token(data, hend)?
+    let w = std.num.parse_u64(std.text.from_utf8_slice(data[ws..wend])?)?
+    let h = std.num.parse_u64(std.text.from_utf8_slice(data[hs..hend])?)?
+    let maxv = std.num.parse_u64(std.text.from_utf8_slice(data[ms..mend])?)?
+    if w == 0u64 || h == 0u64 || w > 65535u64 || h > 65535u64 || maxv != 255u64 { fail std.Malformed { at: 0u64 } }
+    if mend >= data.len() || !is_ws(data[mend]) { fail std.Malformed { at: 0u64 } }
+    let off = mend + 1u64
+    if data.len() - off < w * h * 3u64 { fail std.Malformed { at: 0u64 } }
+    (w.to_u32(), h.to_u32(), off)
+}
+
+priv fn make_ppm(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let hdr = "P6\n${width} ${height}\n255\n"
+    let i: u64 = 0u64
+    while i < hdr.len() {
+        out.push(hdr.byte(i))
+        i += 1u64
+    }
+    let n = width.to_u64() * height.to_u64()
+    let p: u64 = 0u64
+    while p < n {
+        out.push(rgba[p * 4u64])
+        out.push(rgba[p * 4u64 + 1u64])
+        out.push(rgba[p * 4u64 + 2u64])
+        p += 1u64
+    }
+    out
+}
+
+priv fn run_cpu(model_path: str, input_path: str, output_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let blob = std.sys.Fs.read(model_path)?
+    let model: Option<bsr_format.BsrModel> = try {
+        let m = bsr_format.parse_model(blob)?
+        Option.Some(m)
+    } catch {
+        _ => Option.None
+    }
+    let m = match model {
+        .Some(m) => m,
+        .None => {
+            std.sys.Stdio.eprintln("error: ${model_path}: invalid .bsr header/CRC")
+            return 1u8
+        }
+    }
+    let ppm = std.sys.Fs.read(input_path)?
+    let shape: Option<(u32, u32, u64)> = try {
+        let s = parse_ppm(ppm)?
+        Option.Some(s)
+    } catch {
+        _ => Option.None
+    }
+    let (w, h, off) = match shape {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("error: ${input_path}: expected binary P6 PPM (maxval 255)")
+            return 1u8
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let out: Option<Vec<u8>> = try {
+        let r = bsr_cpu.run_rgba8(m, blob, ppm[off..], w, h)?
+        Option.Some(r)
+    } catch {
+        _ => Option.None
+    }
+    let out_rgba = match out {
+        .Some(r) => r,
+        .None => {
+            std.sys.Stdio.eprintln("cpu backend failed")
+            return 1u8
+        }
+    }
+    let t1 = std.perf.now_ns()
+    let out_w = w.to_u64() * m.header.scale.to_u64()
+    let out_h = h.to_u64() * m.header.scale.to_u64()
+    let ppm_out = make_ppm(out_w.to_u32(), out_h.to_u32(), out_rgba)
+    std.sys.Fs.write(output_path, ppm_out)?
+    let ms = (t1 - t0) / 1000000u64
+    std.sys.Stdio.write_out("cpu: ${w}x${h} -> ${out_w.to_u32()}x${out_h.to_u32()} in ${ms} ms\n")?
+    return 0u8
+}
+
+priv fn run_vk(
+    model_path: str,
+    input_path: str,
+    output_path: str,
+    tile_px: u32,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { std.sys.IoError } {
+    let blob = std.sys.Fs.read(model_path)?
+    let model: Option<bsr_format.BsrModel> = try {
+        let m = bsr_format.parse_model(blob)?
+        Option.Some(m)
+    } catch {
+        _ => Option.None
+    }
+    let m = match model {
+        .Some(m) => m,
+        .None => {
+            std.sys.Stdio.eprintln("error: ${model_path}: invalid .bsr header/CRC")
+            return 1u8
+        }
+    }
+    let ppm = std.sys.Fs.read(input_path)?
+    let shape: Option<(u32, u32, u64)> = try {
+        let s = parse_ppm(ppm)?
+        Option.Some(s)
+    } catch {
+        _ => Option.None
+    }
+    let (w, h, off) = match shape {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("error: ${input_path}: expected binary P6 PPM (maxval 255)")
+            return 1u8
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let out: Option<Vec<u8>> = try {
+        let r = bsr_vulkan.upscale_rgb8(m, blob, model_path, ppm[off..], w, h, tile_px)?
+        Option.Some(r)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("vk backend failed: ${e}")
+            Option.None
+        }
+    }
+    let out_rgba = match out {
+        .Some(r) => r,
+        .None => return 1u8,
+    }
+    let t1 = std.perf.now_ns()
+    let out_w = w.to_u64() * m.header.scale.to_u64()
+    let out_h = h.to_u64() * m.header.scale.to_u64()
+    let ppm_out = make_ppm(out_w.to_u32(), out_h.to_u32(), out_rgba)
+    std.sys.Fs.write(output_path, ppm_out)?
+    let ms = (t1 - t0) / 1000000u64
+    std.sys.Stdio.write_out("vk: ${w}x${h} -> ${out_w.to_u32()}x${out_h.to_u32()} tile=${tile_px} in ${ms} ms\n")?
+    return 0u8
+}
+
+priv fn run_vk_bench(
+    model_path: str,
+    input_path: str,
+    output_path: str,
+    tile_px: u32,
+    direct_variant: u8,
+    use_extmem: bool,
+    runs: u64,
+    warmup: u64,
+    cache_in_path: str,
+    cache_out_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { std.sys.IoError } {
+    let t_entry = std.perf.now_ns()
+    let blob = std.sys.Fs.read(model_path)?
+    let parsed: Option<bsr_format.BsrModel> = try {
+        let m = bsr_format.parse_model(blob)?
+        Option.Some(m)
+    } catch {
+        _ => Option.None
+    }
+    let m = match parsed {
+        .Some(m) => m,
+        .None => {
+            std.sys.Stdio.eprintln("bench: invalid model ${model_path}")
+            return 1u8
+        }
+    }
+    let ppm = std.sys.Fs.read(input_path)?
+    let shape: Option<(u32, u32, u64)> = try {
+        let sh = parse_ppm(ppm)?
+        Option.Some(sh)
+    } catch {
+        _ => Option.None
+    }
+    let (w, h, off) = match shape {
+        .Some(sh) => sh,
+        .None => {
+            std.sys.Stdio.eprintln("bench: invalid ppm ${input_path}")
+            return 1u8
+        }
+    }
+    let cache_in: Vec<u8> = if cache_in_path != "" {
+        try { std.sys.Fs.read(cache_in_path)? } catch { _ => Vec.new<u8>() }
+    } else {
+        Vec.new<u8>()
+    }
+    let report = "BloodSR CLI benchmark\n"
+    report.push("model=${model_path}\n")
+    report.push("input=${w}x${h} tile=")
+    report.push_u64(tile_px.to_u64())
+    report.push(" variant=")
+    report.push_u64(direct_variant.to_u64())
+    report.push(" extmem=")
+    report.push_u64(if use_extmem { 1u64 } else { 0u64 })
+    report.push("\n")
+    let out: Option<(Vec<u8>, Vec<u8>)> = try {
+        let pair = bench_core(t_entry, m, blob, model_path, ppm, w, h, off, tile_px, direct_variant,
+                              use_extmem, runs, warmup, true, cache_in.view_of(), false, mut report)?
+        Option.Some(pair)
+    } catch {
+        e => {
+            report.push("bench error: ${e}\n")
+            Option.None
+        }
+    }
+    match out {
+        .Some(pair) => {
+            let (rgba, _cache) = pair
+            let out_w = w.to_u64() * m.header.scale.to_u64()
+            let out_h = h.to_u64() * m.header.scale.to_u64()
+            if output_path != "" {
+                let ppm_out = make_ppm(out_w.to_u32(), out_h.to_u32(), rgba.view_of())
+                std.sys.Fs.write(output_path, ppm_out)?
+            }
+            report.push("ok: ${w}x${h} -> ${out_w.to_u32()}x${out_h.to_u32()}\n")
+            std.sys.Stdio.write_out(report)?
+            0u8
+        }
+        .None => {
+            std.sys.Stdio.write_out(report)?
+            1u8
+        }
+    }
+}
+
+priv fn usage() -> str {
+    "usage:\n  bloodsr_cli --vk-probe\n  bloodsr_cli --inspect <file.bsr>\n  bloodsr_cli --model <file.bsr> --input <in.ppm> --output <out.ppm> [--backend cpu] [--tile N]\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let probe = false
+    let inspect = ""
+    let model = ""
+    let input = ""
+    let output = ""
+    let backend = "cpu"
+    let tile_px: u32 = 0u32
+    let bench = false
+    let direct_variant: u32 = 0u32
+    let use_extmem = false
+    let runs: u64 = 10u64
+    let warmup: u64 = 2u64
+    let cache_in_path = ""
+    let cache_out_path = ""
+    let i: u64 = 0u64
+    while true {
+        let a = arg_at(i)
+        if a == "" { break }
+        if a == "--vk-probe" {
+            probe = true
+        } else if a == "--inspect" {
+            inspect = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--model" {
+            model = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--input" {
+            input = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--output" {
+            output = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--backend" {
+            backend = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--tile" {
+            let tv = std.num.parse_u64(arg_at(i + 1u64)) ?? 0u64
+            tile_px = tv.to_u32()
+            i += 1u64
+        } else if a == "--bench" {
+            bench = true
+        } else if a == "--variant" {
+            let v = arg_at(i + 1u64)
+            direct_variant = if v == "shared" || v == "1" { 1u32 } else { 0u32 }
+            i += 1u64
+        } else if a == "--extmem" {
+            use_extmem = true
+        } else if a == "--runs" {
+            runs = std.num.parse_u64(arg_at(i + 1u64)) ?? 10u64
+            i += 1u64
+        } else if a == "--warmup" {
+            warmup = std.num.parse_u64(arg_at(i + 1u64)) ?? 2u64
+            i += 1u64
+        } else if a == "--cache-in" {
+            cache_in_path = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--cache-out" {
+            cache_out_path = arg_at(i + 1u64)
+            i += 1u64
+        }
+        i += 1u64
+    }
+    provide { bsr_vk_ffi.VkSys } {
+        if probe {
+            let (rc, text) = bsr_vk_ffi.probe_report()
+            std.sys.Stdio.write_out(text) catch { _ => () }
+            return rc
+        }
+    }
+    if inspect != "" {
+        let blob = std.sys.Fs.read(inspect)?
+        let parsed: Option<bsr_format.BsrModel> = try {
+            let m = bsr_format.parse_model(blob)?
+            Option.Some(m)
+        } catch {
+            _ => Option.None
+        }
+        let m = match parsed {
+            .Some(m) => m,
+            .None => {
+                std.sys.Stdio.eprintln("inspect: failed to validate ${inspect}")
+                return 1u8
+            }
+        }
+        let h = m.header
+        std.sys.Stdio.write_out("${inspect}: arch=${h.arch_id} scale=${h.scale} flags=${h.flags} slots=${h.num_slots} tensors=${h.num_tensors} ops=${h.num_ops} phys_buffers=${h.num_phys_buffers} weight_slab=${h.weight_slab_size} bytes f16_weights=${h.f16_weights_size} f32_params=${h.f32_params_size} required_features=${h.required_features} recommended_halo=${h.recommended_halo_px}\n")?
+        return 0u8
+    }
+    if bench && model != "" && input != "" {
+        if backend == "vk" {
+            return provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+                run_vk_bench(model, input, output, tile_px, direct_variant.to_u8(),
+                             use_extmem, runs, warmup, cache_in_path, cache_out_path)?
+            }
+        }
+        std.sys.Stdio.eprintln("error: --bench requires --backend vk")
+        return 1u8
+    }
+    if model != "" && input != "" && output != "" {
+        if backend == "cpu" {
+            return run_cpu(model, input, output)?
+        }
+        if backend == "vk" {
+            return provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+                run_vk(model, input, output, tile_px)?
+            }
+        }
+        std.sys.Stdio.eprintln("error: unknown backend `${backend}` (use cpu or vk)")
+        return 1u8
+    }
+    std.sys.Stdio.write_out(usage())?
+    return 2u8
+}
+
+priv fn rep_kv(mut out: str, key: str, val: u64) {
+    out.push(key)
+    out.push_u64(val)
+    out.push("\n")
+}
+
+priv fn cfg_u64(data: [u8], key: str, default_v: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < data.len() {
+        while i < data.len() {
+            if data[i] == 35u8 {
+                while i < data.len() && data[i] != 10u8 { i += 1u64 }
+                if i < data.len() { i += 1u64 }
+            } else if is_ws(data[i]) {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i >= data.len() { break }
+        let ks = i
+        while i < data.len() && !is_ws(data[i]) && data[i] != 61u8 && data[i] != 35u8 { i += 1u64 }
+        let ke = i
+        while i < data.len() && (data[i] == 32u8 || data[i] == 9u8) { i += 1u64 }
+        if i >= data.len() || data[i] != 61u8 {
+            while i < data.len() && data[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        i += 1u64
+        while i < data.len() && (data[i] == 32u8 || data[i] == 9u8) { i += 1u64 }
+        let vs = i
+        while i < data.len() && !is_ws(data[i]) && data[i] != 35u8 { i += 1u64 }
+        let ve = i
+        if ke - ks == key.len() {
+            let same = true
+            let j: u64 = 0u64
+            while j < key.len() {
+                if data[ks + j] != key.byte(j) { same = false }
+                j += 1u64
+            }
+            if same {
+                let parsed: Option<u64> = try {
+                    let ts = std.text.from_utf8_slice(data[vs..ve])?
+                    let n = std.num.parse_u64(ts)?
+                    Option.Some(n)
+                } catch {
+                    _ => Option.None
+                }
+                if parsed is .Some(n) {
+                    return n
+                }
+            }
+        }
+    }
+    default_v
+}
+
+priv fn bench_core(
+    t_entry: u64,
+    model: bsr_format.BsrModel,
+    blob: [u8],
+    model_path: str,
+    ppm: [u8],
+    w: u32,
+    h: u32,
+    off: u64,
+    tile_px: u32,
+    direct_variant: u8,
+    use_extmem: bool,
+    runs_in: u64,
+    warmup: u64,
+    capture_profile: bool,
+    cache_in: [u8],
+    cache_save: bool,
+    mut report: str,
+) -> (Vec<u8>, Vec<u8>) needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { bsr_vulkan.EngineError } {
+    let created = bsr_vulkan.create_engine(blob, model_path, direct_variant, cache_in, use_extmem)?
+    let .Some(eng) = created else { fail .CtxCreate }
+    let t_engine = std.perf.now_ns()
+    rep_kv(mut report, "entry_to_engine_ns=", t_engine - t_entry)
+
+    let cache_out: Vec<u8> = if cache_save {
+        bsr_vulkan.save_pipeline_cache(eng)
+    } else {
+        Vec.new<u8>()
+    }
+
+    let t_first0 = std.perf.now_ns()
+    let first = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+    let t_first1 = std.perf.now_ns()
+    rep_kv(mut report, "entry_to_first_frame_ns=", t_first1 - t_entry)
+    rep_kv(mut report, "first_run_ns=", t_first1 - t_first0)
+
+    let wi: u64 = 0u64
+    while wi < warmup {
+        let _wr = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+        wi += 1u64
+    }
+
+    let n_runs: u64 = if runs_in < 1u64 { 1u64 } else { runs_in }
+    let times: Vec<u64> = Vec.with_capacity<u64>(n_runs)
+    let ti: u64 = 0u64
+    while ti < n_runs {
+        let ta = std.perf.now_ns()
+        let _tr = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+        let tb = std.perf.now_ns()
+        times.push(tb - ta)
+        ti += 1u64
+    }
+    let n = times.len()
+    times.sort_unstable()
+    let median: u64 = if n == 0u64 {
+        0u64
+    } else if (n % 2u64) == 1u64 {
+        times[n / 2u64]
+    } else {
+        (times[n / 2u64 - 1u64] + times[n / 2u64]) / 2u64
+    }
+    let p95_idx: u64 = if n == 0u64 {
+        0u64
+    } else {
+        let raw = (n * 95u64 + 99u64) / 100u64
+        let idx = if raw == 0u64 { 0u64 } else { raw - 1u64 }
+        if idx >= n { n - 1u64 } else { idx }
+    }
+    let p95: u64 = if n == 0u64 { 0u64 } else { times[p95_idx] }
+    let tmin: u64 = if n == 0u64 { 0u64 } else { times[0u64] }
+    let tmax: u64 = if n == 0u64 { 0u64 } else { times[n - 1u64] }
+    let tsum: u64 = 0u64
+    let si: u64 = 0u64
+    while si < n {
+        tsum += times[si]
+        si += 1u64
+    }
+    let tmean: u64 = if n == 0u64 { 0u64 } else { tsum / n }
+    rep_kv(mut report, "warm_runs=", n)
+    rep_kv(mut report, "warm_median_ns=", median)
+    rep_kv(mut report, "warm_p95_ns=", p95)
+    rep_kv(mut report, "warm_min_ns=", tmin)
+    rep_kv(mut report, "warm_max_ns=", tmax)
+    rep_kv(mut report, "warm_mean_ns=", tmean)
+
+    let per_op: Vec<u64> = Vec.filled<u64>(model.ops.len(), 0u64)
+    let prof_gpu: u64 = 0u64
+    if capture_profile {
+        let prof = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, true)?
+        let ki: u64 = 0u64
+        while ki < per_op.len() && ki < prof.per_op_ns.len() {
+            per_op[ki] = prof.per_op_ns[ki]
+            ki += 1u64
+        }
+        prof_gpu = prof.gpu_ns
+    }
+
+    let stats = bsr_vulkan.engine_stats(eng)
+    let peak_kb = bsr_vk_ffi.peak_rss_kb()
+    let bin_bytes = bsr_vk_ffi.self_binary_size()
+    rep_kv(mut report, "timestamps=", stats.has_timestamps.to_u64())
+    rep_kv(mut report, "external_memory_host=", stats.external_memory_host.to_u64())
+    rep_kv(mut report, "extmem_active=", stats.extmem_active.to_u64())
+    rep_kv(mut report, "extmem_mmap=", stats.extmem_mmap.to_u64())
+    rep_kv(mut report, "external_mem_alignment=", stats.external_mem_alignment.to_u64())
+    rep_kv(mut report, "peak_rss_kb=", peak_kb)
+    rep_kv(mut report, "binary_bytes=", bin_bytes)
+    rep_kv(mut report, "weight_slab_bytes=", stats.weight_slab_bytes)
+    rep_kv(mut report, "activation_arena_bytes=", stats.activation_arena_bytes)
+    rep_kv(mut report, "winograd_workspace_bytes=", stats.winograd_workspace_bytes)
+    rep_kv(mut report, "total_vram_bytes=", stats.total_vram_bytes)
+    rep_kv(mut report, "num_phys_buffers=", stats.num_phys_buffers.to_u64())
+    rep_kv(mut report, "num_pipelines=", stats.num_pipelines)
+    rep_kv(mut report, "cache_in_bytes=", cache_in.len())
+    rep_kv(mut report, "cache_out_bytes=", cache_out.len())
+    rep_kv(mut report, "gpu_profile_total_ns=", prof_gpu)
+    rep_kv(mut report, "op_count=", model.ops.len())
+
+    let oi: u64 = 0u64
+    while oi < model.ops.len() && oi < per_op.len() {
+        report.push("op ")
+        report.push_u64(oi)
+        report.push(" opcode=")
+        report.push_u64(model.ops[oi].opcode.to_u64())
+        report.push(" gpu_ns=")
+        report.push_u64(per_op[oi])
+        report.push("\n")
+        oi += 1u64
+    }
+
+    let first_rgba = first.rgba
+    bsr_vulkan.destroy_engine(move eng)
+    (first_rgba, cache_out)
+}
+
+// ---------------------------------------------------------------------------
+// Android JNI harness (used by the APK runner)
+// ---------------------------------------------------------------------------
+
+priv fn raw_write(path: str, data: [u8]) -> i32 needs { bsr_vk_ffi.AndroidIo } {
+    let pb = std.bytes.of_str(path)
+    bsr_vk_ffi.write_file_raw(pb.view_of(), data)
+}
+
+priv fn android_run_entry() -> u8 needs { std.sys.Fs, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys, bsr_vk_ffi.AndroidIo } fails { std.sys.IoError } {
+    let t_entry = std.perf.now_ns()
+    let model_path = "/data/local/tmp/bloodsr/model.bsr"
+    let input_path = "/data/local/tmp/bloodsr/input.ppm"
+    let output_path = "/data/local/tmp/bloodsr/output.ppm"
+    let report_path = "/data/local/tmp/bloodsr/report.txt"
+    let config_path = "/data/local/tmp/bloodsr/config.txt"
+    let tile_path = "/data/local/tmp/bloodsr/tile.txt"
+    let cache_path = "/data/local/tmp/bloodsr/pipeline_cache.bin"
+
+    let cfg: Vec<u8> = try { std.sys.Fs.read(config_path)? } catch { _ => Vec.new<u8>() }
+    let tile_cfg = cfg_u64(cfg.view_of(), "tile", 4294967295u64)
+    let tile_px: u32 = if tile_cfg != 4294967295u64 {
+        tile_cfg.to_u32()
+    } else {
+        try {
+            let td = std.sys.Fs.read(tile_path)?
+            let t = std.text.from_utf8_slice(td)?.trim()
+            let n = std.num.parse_u64(t)?
+            n.to_u32()
+        } catch {
+            _ => 0u32
+        }
+    }
+    let direct_variant: u8 = cfg_u64(cfg.view_of(), "direct_variant", 0u64).to_u8()
+    let use_extmem = cfg_u64(cfg.view_of(), "extmem", 0u64) != 0u64
+    let runs = cfg_u64(cfg.view_of(), "runs", 1u64)
+    let warmup = cfg_u64(cfg.view_of(), "warmup", 0u64)
+    let cache_load = cfg_u64(cfg.view_of(), "cache_load", 0u64) != 0u64
+    let cache_save = cfg_u64(cfg.view_of(), "cache_save", 0u64) != 0u64
+    let do_profile = cfg_u64(cfg.view_of(), "profile", 1u64) != 0u64
+
+    let report = "BloodSR Android harness\n"
+    report.push("config: tile=")
+    report.push_u64(tile_px.to_u64())
+    report.push(" direct_variant=")
+    report.push_u64(direct_variant.to_u64())
+    report.push(" extmem=")
+    report.push_u64(if use_extmem { 1u64 } else { 0u64 })
+    report.push(" runs=")
+    report.push_u64(runs)
+    report.push(" warmup=")
+    report.push_u64(warmup)
+    report.push(" cache_load=")
+    report.push_u64(if cache_load { 1u64 } else { 0u64 })
+    report.push(" cache_save=")
+    report.push_u64(if cache_save { 1u64 } else { 0u64 })
+    report.push(" profile=")
+    report.push_u64(if do_profile { 1u64 } else { 0u64 })
+    report.push("\n")
+
+    let blob = std.sys.Fs.read(model_path)?
+    let parsed: Option<bsr_format.BsrModel> = try {
+        let m = bsr_format.parse_model(blob)?
+        Option.Some(m)
+    } catch {
+        _ => Option.None
+    }
+    let m = match parsed {
+        .Some(m) => m,
+        .None => {
+            report.push("error: invalid model\n")
+            let _ = raw_write(report_path, std.bytes.of_str(report).view_of())
+            return 1u8
+        }
+    }
+    let ppm = std.sys.Fs.read(input_path)?
+    let shape: Option<(u32, u32, u64)> = try {
+        let sh = parse_ppm(ppm)?
+        Option.Some(sh)
+    } catch {
+        _ => Option.None
+    }
+    let (w, h, off) = match shape {
+        .Some(sh) => sh,
+        .None => {
+            report.push("error: invalid ppm\n")
+            let _ = raw_write(report_path, std.bytes.of_str(report).view_of())
+            return 1u8
+        }
+    }
+    report.push("model arch=")
+    report.push_u64(m.header.arch_id.to_u64())
+    report.push(" ops=")
+    report.push_u64(m.header.num_ops.to_u64())
+    report.push(" input=${w}x${h} tile=")
+    report.push_u64(tile_px.to_u64())
+    report.push("\n")
+
+    let cache_in: Vec<u8> = if cache_load {
+        try { std.sys.Fs.read(cache_path)? } catch { _ => Vec.new<u8>() }
+    } else {
+        Vec.new<u8>()
+    }
+
+    let res: Option<(Vec<u8>, Vec<u8>)> = try {
+        let pair = bench_core(t_entry, m, blob, model_path, ppm, w, h, off, tile_px, direct_variant,
+                              use_extmem, runs, warmup, do_profile, cache_in.view_of(), cache_save, mut report)?
+        Option.Some(pair)
+    } catch {
+        e => {
+            report.push("engine error: ${e}\n")
+            Option.None
+        }
+    }
+    match res {
+        .Some(pair) => {
+            let (rgba, cache_out) = pair
+            if cache_save && cache_out.len() > 0u64 {
+                let crc = raw_write(cache_path, cache_out.view_of())
+                report.push("cache_write_rc=")
+                report.push_u64(if crc == 0i32 { 0u64 } else { 1u64 })
+                report.push("\n")
+            }
+            let out_w = w.to_u64() * m.header.scale.to_u64()
+            let out_h = h.to_u64() * m.header.scale.to_u64()
+            let ppm_out = make_ppm(out_w.to_u32(), out_h.to_u32(), rgba.view_of())
+            let _ = raw_write(output_path, ppm_out.view_of())
+            report.push("ok: ${w}x${h} -> ${out_w.to_u32()}x${out_h.to_u32()}\n")
+            let _ = raw_write(report_path, std.bytes.of_str(report).view_of())
+            0u8
+        }
+        .None => {
+            let _ = raw_write(report_path, std.bytes.of_str(report).view_of())
+            1u8
+        }
+    }
+}
+
+@export("Java_com_bloodsr_run_RunActivity_nativeRun")
+pub fn android_native_run(env: u64, thiz: u64) {
+    let _ = env
+    let _ = thiz
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys, bsr_vk_ffi.AndroidIo } {
+        let _rc: u8 = try {
+            android_run_entry()?
+        } catch {
+            _ => 1u8
+        }
+    }
+}

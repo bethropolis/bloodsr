@@ -1,0 +1,15 @@
+// BloodSR Lab Workspace Manifest
+Workspace {
+    members: [
+        "pkg/bsr_format",
+        "pkg/bsr_cpu",
+        "pkg/bsr_plan",
+        "pkg/bsr_cabi",
+        "pkg/bsr_vk_ffi",
+        "backends/vulkan",
+        "backends/webgpu_wasm",
+        "app/bloodsr_cli",
+        "app/bsr_convert",
+    ]
+    toolchain: "0.0.25"
+}

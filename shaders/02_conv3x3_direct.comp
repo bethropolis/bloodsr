@@ -1,0 +1,125 @@
+#version 460
+#include "common.glsl"
+
+// Direct Register-Tiled 3x3 Convolution (2x2 spatial pixels x 4 output channels per thread)
+// Weight layout: LAYOUT_CONV3X3_O4_HW_I4_4I4O -> [O/4][3][3][I/4][4_in][4_out] (FP16)
+// Precision: FP16 storage, FP32 accumulation, FP32 bias & PReLU slopes.
+// Dispatch: ceil(W / 16), ceil(H / 16), OUT_C4
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uint ox0 = gl_GlobalInvocationID.x * 2u;
+    uint oy0 = gl_GlobalInvocationID.y * 2u;
+    uint oc4 = gl_GlobalInvocationID.z;
+    if (ox0 >= pc.width || oy0 >= pc.height || oc4 >= OUT_C4) return;
+
+    BufF16Vec4 src0 = BufF16Vec4(pc.src0_ptr);
+    BufF16Vec4 dst  = BufF16Vec4(pc.dst_ptr);
+    BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+
+    vec4 b = (pc.bias_ptr != 0ul) ? bias_buf.v[oc4] : vec4(0.0);
+    vec4 acc00 = b;
+    vec4 acc01 = b;
+    vec4 acc10 = b;
+    vec4 acc11 = b;
+
+    // Base byte address for this oc4 filter block: oc4 * 9 * IN_C4 * 32 bytes
+    uint64_t w_base = pc.weight_ptr + uint64_t(oc4) * uint64_t(9u * IN_C4) * 32ul;
+
+    int W = int(pc.width);
+    int H = int(pc.height);
+
+    // Register-tiled 2x2 output patch needs a 4x4 input neighborhood (oy0-1 .. oy0+2, ox0-1 .. ox0+2)
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        int iy0 = int(oy0) + int(ky) - 1;
+        int iy1 = iy0 + 1;
+        bool y0_ok = (iy0 >= 0 && iy0 < H);
+        bool y1_ok = (iy1 >= 0 && iy1 < H);
+
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            int ix0 = int(ox0) + int(kx) - 1;
+            int ix1 = ix0 + 1;
+            bool x0_ok = (ix0 >= 0 && ix0 < W);
+            bool x1_ok = (ix1 >= 0 && ix1 < W);
+
+            uint row0_base = uint(max(iy0, 0)) * pc.width;
+            uint row1_base = uint(max(iy1, 0)) * pc.width;
+            uint idx00 = (row0_base + uint(max(ix0, 0))) * IN_C4;
+            uint idx01 = (row0_base + uint(max(ix1, 0))) * IN_C4;
+            uint idx10 = (row1_base + uint(max(ix0, 0))) * IN_C4;
+            uint idx11 = (row1_base + uint(max(ix1, 0))) * IN_C4;
+
+            uint64_t w_khw = w_base + uint64_t((ky * 3u + kx) * IN_C4) * 32ul;
+
+            for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                vec4 p00 = (y0_ok && x0_ok) ? vec4(src0.v[idx00 + ic4]) : vec4(0.0);
+                vec4 p01 = (y0_ok && x1_ok) ? vec4(src0.v[idx01 + ic4]) : vec4(0.0);
+                vec4 p10 = (y1_ok && x0_ok) ? vec4(src0.v[idx10 + ic4]) : vec4(0.0);
+                vec4 p11 = (y1_ok && x1_ok) ? vec4(src0.v[idx11 + ic4]) : vec4(0.0);
+
+                BufWeightF16Mat4 wblk = BufWeightF16Mat4(w_khw + uint64_t(ic4) * 32ul);
+                vec4 w0 = vec4(wblk.row[0]);
+                vec4 w1 = vec4(wblk.row[1]);
+                vec4 w2 = vec4(wblk.row[2]);
+                vec4 w3 = vec4(wblk.row[3]);
+
+                // Outer-product FMAs (reuse loaded weights 4x across the 2x2 spatial tile)
+                acc00 = fma(vec4(p00.x), w0, acc00);
+                acc00 = fma(vec4(p00.y), w1, acc00);
+                acc00 = fma(vec4(p00.z), w2, acc00);
+                acc00 = fma(vec4(p00.w), w3, acc00);
+
+                acc01 = fma(vec4(p01.x), w0, acc01);
+                acc01 = fma(vec4(p01.y), w1, acc01);
+                acc01 = fma(vec4(p01.z), w2, acc01);
+                acc01 = fma(vec4(p01.w), w3, acc01);
+
+                acc10 = fma(vec4(p10.x), w0, acc10);
+                acc10 = fma(vec4(p10.y), w1, acc10);
+                acc10 = fma(vec4(p10.z), w2, acc10);
+                acc10 = fma(vec4(p10.w), w3, acc10);
+
+                acc11 = fma(vec4(p11.x), w0, acc11);
+                acc11 = fma(vec4(p11.y), w1, acc11);
+                acc11 = fma(vec4(p11.z), w2, acc11);
+                acc11 = fma(vec4(p11.w), w3, acc11);
+            }
+        }
+    }
+
+    // Fused epilogue helper per pixel
+    vec4 vals[4] = vec4[4](acc00, acc01, acc10, acc11);
+    uvec2 coords[4] = uvec2[4](
+        uvec2(ox0,      oy0),
+        uvec2(ox0 + 1u, oy0),
+        uvec2(ox0,      oy0 + 1u),
+        uvec2(ox0 + 1u, oy0 + 1u)
+    );
+
+    float alpha = uintBitsToFloat(ALPHA_BITS);
+
+    for (uint i = 0u; i < 4u; ++i) {
+        uint px = coords[i].x;
+        uint py = coords[i].y;
+        if (px >= pc.width || py >= pc.height) continue;
+
+        uint out_idx = (py * pc.width + px) * OUT_C4 + oc4;
+        vec4 v = apply_activation(vals[i], oc4);
+
+        if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
+            // SPAN SPAB tail: out = (sigmoid(v) + alpha) * (v_or_res)
+            // Note: verify exact SPAB formula against spandrel SPAN implementation in Spike 0:
+            //   sim_att = sigmoid(out3) - 0.5
+            //   out = (out3 + x) * sim_att   (where x is in src1_ptr)
+            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+            vec4 skip = vec4(src1.v[out_idx]);
+            vec4 sim_att = (vec4(1.0) / (vec4(1.0) + exp(-v))) + vec4(alpha);
+            v = (v + skip) * sim_att;
+        } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
+            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+            v += vec4(src1.v[out_idx]);
+        }
+
+        dst.v[out_idx] = f16vec4(v);
+    }
+}

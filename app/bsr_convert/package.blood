@@ -1,0 +1,12 @@
+// Host-only native Blood converter: .safetensors / PyTorch ZIP .pth -> .bsr v1.
+// Never shipped in libbloodsr.so, bloodsr_cli, or bloodsr_core.wasm.
+Package {
+    name: "bsr_convert"
+    entry: "bsr_convert.main"
+    caps: [.Stdio, .Env, .Fs]
+    deps: [
+        Dep { name: "bsr_format" }
+        Dep { name: "bsr_plan" }
+        Dep { name: "bsr_cpu" }
+    ]
+}

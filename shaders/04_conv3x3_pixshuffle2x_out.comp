@@ -1,0 +1,83 @@
+#version 460
+#include "common.glsl"
+
+// Zero-Pass 2x PixelShuffle Tail Shader!
+// Computes Conv3x3(IN_C -> 16 perm-RGBA) directly into 4 output RGBA8 pixels:
+//   (2x, 2y), (2x+1, 2y), (2x, 2y+1), (2x+1, 2y+1).
+// Weight layout: LAYOUT_TAIL_PIXSHUFFLE2X_RGBA -> [4_subpx][3][3][I/4][4_in][4_rgba]
+// Optional EPI_ADD_NEAREST2X_INPUT adds the raw input RGB pixel (src1_ptr = raw RGBA8 buffer)
+// for models with a global nearest-neighbor skip connection.
+// Dispatch: ceil(W / 8), ceil(H / 8), 1
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) return;
+
+    BufF16Vec4 src0 = BufF16Vec4(pc.src0_ptr);
+    BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+    BufU32 out_rgba = BufU32(pc.dst_ptr);
+
+    vec4 acc[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        acc[s] = (pc.bias_ptr != 0ul) ? bias_buf.v[s] : vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    int W = int(pc.width);
+    int H = int(pc.height);
+    uint64_t subpx_stride = uint64_t(9u * IN_C4) * 32ul;
+
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        int iy = int(y) + int(ky) - 1;
+        bool y_ok = (iy >= 0 && iy < H);
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            int ix = int(x) + int(kx) - 1;
+            if (!y_ok || ix < 0 || ix >= W) continue;
+
+            uint in_base = (uint(iy) * pc.width + uint(ix)) * IN_C4;
+            uint64_t khw_off = uint64_t((ky * 3u + kx) * IN_C4) * 32ul;
+
+            for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                vec4 pin = vec4(src0.v[in_base + ic4]);
+                for (uint s = 0u; s < 4u; ++s) {
+                    BufWeightF16Mat4 wblk = BufWeightF16Mat4(
+                        pc.weight_ptr + uint64_t(s) * subpx_stride + khw_off + uint64_t(ic4) * 32ul
+                    );
+                    acc[s] = fma(vec4(pin.x), vec4(wblk.row[0]), acc[s]);
+                    acc[s] = fma(vec4(pin.y), vec4(wblk.row[1]), acc[s]);
+                    acc[s] = fma(vec4(pin.z), vec4(wblk.row[2]), acc[s]);
+                    acc[s] = fma(vec4(pin.w), vec4(wblk.row[3]), acc[s]);
+                }
+            }
+        }
+    }
+
+    vec4 skip_rgb = vec4(0.0);
+    if ((EPILOGUE_FLAGS & EPI_ADD_NEAREST2X_INPUT) != 0u && pc.src1_ptr != 0ul) {
+        BufU32 raw_in = BufU32(pc.src1_ptr);
+        skip_rgb = unpack_rgba8(raw_in.v[y * pc.width + x]);
+        skip_rgb.a = 0.0;
+    }
+
+    // Optional output denormalization stored in aux_ptr (vec4 out_mean, float out_scale)
+    vec4 out_mean = vec4(0.0);
+    float out_scale = 1.0;
+    if (pc.aux_ptr != 0ul) {
+        BufF32Vec4 denorm = BufF32Vec4(pc.aux_ptr);
+        out_mean = denorm.v[0];
+        out_scale = denorm.v[1].x;
+    }
+
+    uint out_w = pc.width * 2u;
+    uint ox = x * 2u;
+    uint oy = y * 2u;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        vec4 px = acc[s] * out_scale + out_mean + skip_rgb;
+        px.a = 1.0;
+        uint dx = ox + (s & 1u);
+        uint dy = oy + (s >> 1u);
+        out_rgba.v[dy * out_w + dx] = pack_rgba8(px);
+    }
+}

@@ -1,0 +1,1434 @@
+namespace bsr_convert
+
+// Unit tests for app/bsr_convert: safetensors reader, restricted pickle VM,
+// f64 Conv3XC folding, GPU weight swizzlers, alias/barrier scheduler, and the
+// Zone 2 driver-canary round-trip through bsr_cpu.
+
+priv fn push_u16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push(((x >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v.push(((x >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn push_bytes(mut v: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        v.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn rd_f16(bytes: [u8], off: u64) -> f32 {
+    let lo = bytes[off].to_u16()
+    let hi = bytes[off + 1u64].to_u16()
+    std.f16.from_bits(lo | (hi << 8u16)).to_f32()
+}
+
+priv fn f16v(x: f32) -> f32 {
+    std.f16.from_bits(std.f16.to_bits(std.f32.to_f16(x))).to_f32()
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 { -d <= eps } else { d <= eps }
+}
+
+// ---------------------------------------------------------------------------
+// .safetensors
+// ---------------------------------------------------------------------------
+
+priv fn make_safetensors_fixture() -> Vec<u8> {
+    let data: Vec<u8> = Vec.new<u8>()
+    // a: F32 [2,2] at 0..16
+    push_u32(mut data, std.f32.to_bits(1.0f32))
+    push_u32(mut data, std.f32.to_bits(-2.5f32))
+    push_u32(mut data, std.f32.to_bits(3.25f32))
+    push_u32(mut data, std.f32.to_bits(4.0f32))
+    // b: F16 [4] at 16..24
+    push_u16(mut data, std.f16.to_bits(std.f32.to_f16(1.0f32)))
+    push_u16(mut data, std.f16.to_bits(std.f32.to_f16(2.0f32)))
+    push_u16(mut data, std.f16.to_bits(std.f32.to_f16(-0.5f32)))
+    push_u16(mut data, std.f16.to_bits(std.f32.to_f16(0.25f32)))
+    // c: BF16 [2] at 24..28
+    push_u16(mut data, 0x3F80u16) // 1.0
+    push_u16(mut data, 0xC000u16) // -2.0
+    let header = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"b\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[16,24]},\"c\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[24,28]},\"__metadata__\":{\"format\":\"pt\"}}"
+    let blob: Vec<u8> = Vec.new<u8>()
+    push_u64(mut blob, header.len())
+    push_bytes(mut blob, header)
+    let i: u64 = 0u64
+    while i < data.len() {
+        blob.push(data[i])
+        i += 1u64
+    }
+    blob
+}
+
+test "safetensors reader decodes F32, F16 and BF16 tensors and ignores __metadata__" {
+    let blob = make_safetensors_fixture()
+    let tensors = bsr_convert.safetensors.parse_safetensors(blob.view_of())?
+    assert tensors.len() == 3u64
+    assert tensors[0u64].name == "a"
+    assert tensors[0u64].rank == 2u64
+    assert tensors[0u64].shape[0u64] == 2u64 && tensors[0u64].shape[1u64] == 2u64
+    assert approx(tensors[0u64].data[0u64], 1.0f32, 1e-7f32)
+    assert approx(tensors[0u64].data[1u64], -2.5f32, 1e-7f32)
+    assert approx(tensors[0u64].data[2u64], 3.25f32, 1e-7f32)
+    assert approx(tensors[0u64].data[3u64], 4.0f32, 1e-7f32)
+
+    assert tensors[1u64].name == "b"
+    assert tensors[1u64].dtype == bsr_convert.common.DTYPE_F16
+    assert approx(tensors[1u64].data[0u64], 1.0f32, 1e-6f32)
+    assert approx(tensors[1u64].data[1u64], 2.0f32, 1e-6f32)
+    assert approx(tensors[1u64].data[2u64], -0.5f32, 1e-6f32)
+    assert approx(tensors[1u64].data[3u64], 0.25f32, 1e-6f32)
+
+    assert tensors[2u64].name == "c"
+    assert tensors[2u64].dtype == bsr_convert.common.DTYPE_BF16
+    assert approx(tensors[2u64].data[0u64], 1.0f32, 1e-7f32)
+    assert approx(tensors[2u64].data[1u64], -2.0f32, 1e-7f32)
+}
+
+test "safetensors reader rejects truncated and oversized headers" {
+    let blob = make_safetensors_fixture()
+    let bad1 = try { let _ = bsr_convert.safetensors.parse_safetensors(blob[0u64..4u64])?; false } catch { _ => true }
+    assert bad1
+    let bad2 = try { let _ = bsr_convert.safetensors.parse_safetensors(blob[0u64..20u64])?; false } catch { _ => true }
+    assert bad2
+}
+
+// ---------------------------------------------------------------------------
+// Pickle VM
+// ---------------------------------------------------------------------------
+
+priv fn pkl_str(mut v: Vec<u8>, s: str) {
+    v.push(0x8Cu8) // SHORT_BINUNICODE
+    v.push(s.len().to_u8())
+    push_bytes(mut v, s)
+}
+
+priv fn pkl_global(mut v: Vec<u8>, module: str, name: str) {
+    v.push(0x63u8) // GLOBAL
+    push_bytes(mut v, module)
+    v.push(10u8)
+    push_bytes(mut v, name)
+    v.push(10u8)
+}
+
+priv fn make_nested_pickle() -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push(0x80u8)
+    v.push(2u8) // PROTO 2
+    v.push(0x7Du8) // EMPTY_DICT
+    pkl_str(mut v, "outer")
+    v.push(0x7Du8) // EMPTY_DICT
+    v.push(0x28u8) // MARK
+    pkl_str(mut v, "inner")
+    pkl_str(mut v, "value")
+    v.push(0x75u8) // SETITEMS
+    v.push(0x73u8) // SETITEM
+    pkl_str(mut v, "od")
+    pkl_global(mut v, "collections", "OrderedDict")
+    v.push(0x29u8) // EMPTY_TUPLE
+    v.push(0x52u8) // REDUCE
+    v.push(0x28u8) // MARK
+    pkl_str(mut v, "k")
+    v.push(0x4Bu8) // BININT1
+    v.push(7u8)
+    v.push(0x75u8) // SETITEMS
+    v.push(0x73u8) // SETITEM
+    v.push(0x2Eu8) // STOP
+    v
+}
+
+test "pickle VM parses nested dicts and OrderedDict" {
+    let pkl = make_nested_pickle()
+    let root = bsr_convert.pth_zip.parse_pickle(pkl.view_of())?
+    let saw_outer = false
+    let saw_od = false
+    match root {
+        .Dict { items } => {
+            let i: u64 = 0u64
+            while i + 1u64 < items.len() {
+                match items[i] {
+                    .Str { value } => {
+                        if value == "outer" {
+                            match items[i + 1u64] {
+                                .Dict { items: inner } => {
+                                    assert inner.len() == 2u64
+                                    match inner[0u64] {
+                                        .Str { value: k } => assert k == "inner",
+                                        _ => assert false,
+                                    }
+                                    match inner[1u64] {
+                                        .Str { value: val } => assert val == "value",
+                                        _ => assert false,
+                                    }
+                                    saw_outer = true
+                                }
+                                _ => assert false,
+                            }
+                        } else if value == "od" {
+                            match items[i + 1u64] {
+                                .Dict { items: inner } => {
+                                    assert inner.len() == 2u64
+                                    match inner[0u64] {
+                                        .Str { value: k } => assert k == "k",
+                                        _ => assert false,
+                                    }
+                                    match inner[1u64] {
+                                        .Int { value: iv } => assert iv == 7i64,
+                                        _ => assert false,
+                                    }
+                                    saw_od = true
+                                }
+                                _ => assert false,
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                i += 2u64
+            }
+        }
+        _ => assert false,
+    }
+    assert saw_outer
+    assert saw_od
+}
+
+test "pickle VM rejects unsafe globals with a .safetensors hint" {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push(0x80u8)
+    v.push(2u8)
+    pkl_global(mut v, "os", "system")
+    v.push(0x29u8) // EMPTY_TUPLE
+    v.push(0x52u8) // REDUCE
+    v.push(0x2Eu8) // STOP
+    let msg = try {
+        let _ = bsr_convert.pth_zip.parse_pickle(v.view_of())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert msg.contains("os.system")
+    assert msg.contains("safetensors")
+    let msg2 = try {
+        let _ = bsr_convert.pth_zip.parse_pickle(bsr_convert.common.copy_bytes(b"not a pickle").view_of())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert msg2.contains("pickle")
+}
+
+priv fn make_tensor_pickle(shape0: u8, shape1: u8, stride0: u8, stride1: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push(0x80u8)
+    v.push(2u8) // PROTO 2
+    v.push(0x7Du8) // EMPTY_DICT
+    v.push(0x28u8) // MARK
+    pkl_str(mut v, "w")
+    pkl_global(mut v, "torch._utils", "_rebuild_tensor_v2")
+    v.push(0x28u8) // MARK (args)
+    v.push(0x28u8) // MARK (persistent id)
+    pkl_str(mut v, "storage")
+    pkl_global(mut v, "torch", "FloatStorage")
+    pkl_str(mut v, "0")
+    pkl_str(mut v, "cpu")
+    v.push(0x4Bu8) // BININT1
+    v.push(4u8)
+    v.push(0x74u8) // TUPLE -> persistent id
+    v.push(0x51u8) // BINPERSID
+    v.push(0x4Bu8) // BININT1 storage_offset = 0
+    v.push(0u8)
+    v.push(0x28u8) // MARK size
+    v.push(0x4Bu8)
+    v.push(shape0)
+    v.push(0x4Bu8)
+    v.push(shape1)
+    v.push(0x74u8) // TUPLE
+    v.push(0x28u8) // MARK stride
+    v.push(0x4Bu8)
+    v.push(stride0)
+    v.push(0x4Bu8)
+    v.push(stride1)
+    v.push(0x74u8) // TUPLE
+    v.push(0x89u8) // NEWFALSE (requires_grad)
+    pkl_global(mut v, "collections", "OrderedDict")
+    v.push(0x29u8) // EMPTY_TUPLE
+    v.push(0x52u8) // REDUCE (backward hooks)
+    v.push(0x74u8) // TUPLE args
+    v.push(0x52u8) // REDUCE _rebuild_tensor_v2
+    v.push(0x75u8) // SETITEMS
+    v.push(0x2Eu8) // STOP
+    v
+}
+
+test "pickle VM builds _rebuild_tensor_v2 references with stride and offset" {
+    let pkl = make_tensor_pickle(2u8, 2u8, 1u8, 2u8)
+    let root = bsr_convert.pth_zip.parse_pickle(pkl.view_of())?
+    let ok = false
+    match root {
+        .Dict { items } => {
+            assert items.len() == 2u64
+            match items[1u64] {
+                .Tensor { ref } => {
+                    assert ref.storage_kind == "FloatStorage"
+                    assert ref.storage_key == "0"
+                    assert ref.storage_offset == 0u64
+                    assert ref.shape.len() == 2u64 && ref.shape[0u64] == 2u64 && ref.shape[1u64] == 2u64
+                    assert ref.stride[0u64] == 1u64 && ref.stride[1u64] == 2u64
+                    ok = true
+                }
+                _ => (),
+            }
+        }
+        _ => (),
+    }
+    assert ok
+}
+
+test "pickle VM supports protocol 4 FRAME, STACK_GLOBAL and MEMOIZE" {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push(0x80u8)
+    v.push(4u8) // PROTO 4
+    v.push(0x95u8) // FRAME
+    push_u64(mut v, 0u64)
+    pkl_str(mut v, "collections")
+    pkl_str(mut v, "OrderedDict")
+    v.push(0x93u8) // STACK_GLOBAL
+    v.push(0x29u8) // EMPTY_TUPLE
+    v.push(0x52u8) // REDUCE
+    v.push(0x94u8) // MEMOIZE (0)
+    v.push(0x28u8) // MARK
+    pkl_str(mut v, "x")
+    v.push(0x4Bu8) // BININT1
+    v.push(5u8)
+    v.push(0x75u8) // SETITEMS
+    v.push(0x94u8) // MEMOIZE (1)
+    v.push(0x2Eu8) // STOP
+    let root = bsr_convert.pth_zip.parse_pickle(v.view_of())?
+    match root {
+        .Dict { items } => {
+            assert items.len() == 2u64
+            match items[0u64] {
+                .Str { value } => assert value == "x",
+                _ => assert false,
+            }
+            match items[1u64] {
+                .Int { value } => assert value == 5i64,
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZIP .pth loading
+// ---------------------------------------------------------------------------
+
+priv struct ZipSpec {
+    name: str,
+    payload: Vec<u8>,
+    comp_size: u64,
+    uncomp_size: u64,
+    method: u16,
+}
+
+priv fn make_zip(specs: Vec<ZipSpec>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let local_offs: Vec<u64> = Vec.new<u64>()
+    let n = specs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let name = specs[i].name
+        let payload = specs[i].payload
+        local_offs.push(out.len())
+        push_u32(mut out, 0x04034b50u32)
+        push_u16(mut out, 20u16) // version needed
+        push_u16(mut out, 0u16)  // flags
+        push_u16(mut out, specs[i].method)
+        push_u16(mut out, 0u16)  // mod time
+        push_u16(mut out, 0u16)  // mod date
+        push_u32(mut out, 0u32)  // crc (not checked by reader)
+        push_u32(mut out, specs[i].comp_size.to_u32())
+        push_u32(mut out, specs[i].uncomp_size.to_u32())
+        push_u16(mut out, name.len().to_u16())
+        push_u16(mut out, 0u16)  // extra len
+        push_bytes(mut out, name)
+        let k: u64 = 0u64
+        while k < payload.len() {
+            out.push(payload[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let cd_off = out.len()
+    let j: u64 = 0u64
+    while j < n {
+        let name = specs[j].name
+        push_u32(mut out, 0x02014b50u32)
+        push_u16(mut out, 0x031Eu16) // version made by
+        push_u16(mut out, 20u16)     // version needed
+        push_u16(mut out, 0u16)      // flags
+        push_u16(mut out, specs[j].method)
+        push_u16(mut out, 0u16)      // mod time
+        push_u16(mut out, 0u16)      // mod date
+        push_u32(mut out, 0u32)      // crc
+        push_u32(mut out, specs[j].comp_size.to_u32())
+        push_u32(mut out, specs[j].uncomp_size.to_u32())
+        push_u16(mut out, name.len().to_u16())
+        push_u16(mut out, 0u16) // extra
+        push_u16(mut out, 0u16) // comment
+        push_u16(mut out, 0u16) // disk
+        push_u16(mut out, 0u16) // internal attr
+        push_u32(mut out, 0u32) // external attr
+        push_u32(mut out, local_offs[j].to_u32())
+        push_bytes(mut out, name)
+        j += 1u64
+    }
+    let cd_size = out.len() - cd_off
+    push_u32(mut out, 0x06054b50u32)
+    push_u16(mut out, 0u16) // disk
+    push_u16(mut out, 0u16) // cd start disk
+    push_u16(mut out, n.to_u16())
+    push_u16(mut out, n.to_u16())
+    push_u32(mut out, cd_size.to_u32())
+    push_u32(mut out, cd_off.to_u32())
+    push_u16(mut out, 0u16) // comment len
+    out
+}
+
+priv fn make_pth_zip() -> Vec<u8> {
+    let pkl = make_tensor_pickle(2u8, 2u8, 1u8, 2u8)
+    let stored_data: Vec<u8> = Vec.new<u8>()
+    push_u32(mut stored_data, std.f32.to_bits(1.0f32))
+    push_u32(mut stored_data, std.f32.to_bits(2.0f32))
+    push_u32(mut stored_data, std.f32.to_bits(3.0f32))
+    push_u32(mut stored_data, std.f32.to_bits(4.0f32))
+    // Stored-block DEFLATE stream for [5.0, 6.0].
+    let uncomp2: Vec<u8> = Vec.new<u8>()
+    push_u32(mut uncomp2, std.f32.to_bits(5.0f32))
+    push_u32(mut uncomp2, std.f32.to_bits(6.0f32))
+    let defl: Vec<u8> = Vec.new<u8>()
+    defl.push(0x01u8)
+    push_u16(mut defl, 8u16)
+    push_u16(mut defl, (65535u16 ^ 8u16))
+    let di: u64 = 0u64
+    while di < uncomp2.len() {
+        defl.push(uncomp2[di])
+        di += 1u64
+    }
+    let bo = bsr_convert.common.copy_bytes(b"little")
+    let specs: Vec<ZipSpec> = Vec.new<ZipSpec>()
+    specs.push(ZipSpec { name: "archive/data.pkl", payload: pkl, comp_size: pkl.len(), uncomp_size: pkl.len(), method: 0u16 })
+    specs.push(ZipSpec { name: "archive/byteorder", payload: bo, comp_size: bo.len(), uncomp_size: bo.len(), method: 0u16 })
+    specs.push(ZipSpec { name: "archive/data/0", payload: stored_data, comp_size: stored_data.len(), uncomp_size: stored_data.len(), method: 0u16 })
+    specs.push(ZipSpec { name: "archive/data/1", payload: defl, comp_size: defl.len(), uncomp_size: uncomp2.len(), method: 8u16 })
+    make_zip(specs)
+}
+
+test "ZIP reader loads STORE and DEFLATE entries and decodes strided tensors" {
+    let blob = make_pth_zip()
+    // Direct DEFLATE read of archive/data/1.
+    let zip = bsr_convert.pth_zip.parse_zip(blob.view_of())?
+    let idx_opt = bsr_convert.pth_zip.zip_find(zip.entries, "archive/data/1")
+    let idx = match idx_opt {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    assert idx_opt is .Some(_)
+    let raw = bsr_convert.pth_zip.zip_read(blob.view_of(), zip.entries[idx])?
+    assert raw.len() == 8u64
+    assert approx(bsr_convert.common.rd_f32(raw.view_of(), 0u64), 5.0f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(raw.view_of(), 4u64), 6.0f32, 1e-7f32)
+
+    // Full .pth load: shape (2,2), stride (1,2) -> logical [1,3,2,4].
+    let tensors = bsr_convert.pth_zip.load_pth_tensors(blob.view_of())?
+    assert tensors.len() == 1u64
+    assert tensors[0u64].name == "w"
+    assert tensors[0u64].rank == 2u64
+    assert tensors[0u64].shape[0u64] == 2u64 && tensors[0u64].shape[1u64] == 2u64
+    assert approx(tensors[0u64].data[0u64], 1.0f32, 1e-7f32)
+    assert approx(tensors[0u64].data[1u64], 3.0f32, 1e-7f32)
+    assert approx(tensors[0u64].data[2u64], 2.0f32, 1e-7f32)
+    assert approx(tensors[0u64].data[3u64], 4.0f32, 1e-7f32)
+}
+
+test "ZIP reader rejects legacy non-ZIP .pth payloads" {
+    let legacy = bsr_convert.common.copy_bytes(b"legacy pickle bytes")
+    let msg = try {
+        let _ = bsr_convert.pth_zip.parse_zip(legacy.view_of())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert msg.contains("Unsupported legacy/module .pth")
+    assert msg.contains(".safetensors")
+}
+
+// ---------------------------------------------------------------------------
+// Conv3XC folding (f64)
+// ---------------------------------------------------------------------------
+
+test "Conv3XC fold matches analytical reference exactly" {
+    // Case 1: unit inner channels, 3x3 corners 1 + center 2, skip center 2.
+    let sk_w: [f32; 1] = [2.0f32]
+    let sk_b: [f32; 1] = [0.5f32]
+    let c0_w: [f32; 1] = [1.0f32]
+    let c0_b: [f32; 1] = [1.0f32]
+    let c1_w: [f32; 9] = [1.0f32, 0.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let c1_b: [f32; 1] = [0.25f32]
+    let c2_w: [f32; 1] = [3.0f32]
+    let c2_b: [f32; 1] = [-0.5f32]
+    let r = bsr_convert.reparam.fold_conv3xc(
+        sk_w, sk_b, c0_w, c0_b, c1_w, c1_b, c2_w, c2_b, 1u64, 1u64, 1u64, 1u64)
+    assert r.weight.len() == 9u64
+    assert r.bias.len() == 1u64
+    // corners = 3, center = 3*2 + 2 = 8, edges = 0
+    assert approx(r.weight[0u64], 3.0f32, 1e-6f32)
+    assert approx(r.weight[2u64], 3.0f32, 1e-6f32)
+    assert approx(r.weight[4u64], 8.0f32, 1e-6f32)
+    assert approx(r.weight[6u64], 3.0f32, 1e-6f32)
+    assert approx(r.weight[8u64], 3.0f32, 1e-6f32)
+    assert approx(r.weight[1u64], 0.0f32, 1e-6f32)
+    assert approx(r.bias[0u64], 18.75f32, 1e-6f32)
+
+    // Case 2: mismatched middle sizes (m0=1, m1=2).
+    let sk_w2: [f32; 1] = [0.5f32]
+    let sk_b2: [f32; 1] = [1.5f32]
+    let c0_w2: [f32; 1] = [2.0f32]
+    let c0_b2: [f32; 1] = [3.0f32]
+    let c1_w2: [f32; 18] = [
+        1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let c1_b2: [f32; 2] = [0.0f32, 1.0f32]
+    let c2_w2: [f32; 2] = [0.5f32, 2.0f32]
+    let c2_b2: [f32; 1] = [-1.0f32]
+    let r2 = bsr_convert.reparam.fold_conv3xc(
+        sk_w2, sk_b2, c0_w2, c0_b2, c1_w2, c1_b2, c2_w2, c2_b2, 1u64, 1u64, 1u64, 2u64)
+    // all ones from branch B (0.5*2 = 1) + center 2*2 = 4 + skip 0.5 => center 5.5, others 1.0
+    assert approx(r2.weight[0u64], 1.0f32, 1e-6f32)
+    assert approx(r2.weight[4u64], 5.5f32, 1e-6f32)
+    assert approx(r2.weight[8u64], 1.0f32, 1e-6f32)
+    // b01 = [27, 4]; b_branch = 0.5*27 + 2*4 - 1 = 20.5; + sk_b 1.5 = 22.0
+    assert approx(r2.bias[0u64], 22.0f32, 1e-6f32)
+}
+
+test "Conv3XC fold matches direct fp64 reference across random-shaped blocks" {
+    let c_out: u64 = 2u64
+    let c_in: u64 = 2u64
+    let m0: u64 = 2u64
+    let m1: u64 = 3u64
+    let sk_w: Vec<f32> = Vec.with_capacity<f32>(c_out * c_in)
+    let sk_b: Vec<f32> = Vec.with_capacity<f32>(c_out)
+    let c0_w: Vec<f32> = Vec.with_capacity<f32>(m0 * c_in)
+    let c0_b: Vec<f32> = Vec.with_capacity<f32>(m0)
+    let c1_w: Vec<f32> = Vec.with_capacity<f32>(m1 * m0 * 9u64)
+    let c1_b: Vec<f32> = Vec.with_capacity<f32>(m1)
+    let c2_w: Vec<f32> = Vec.with_capacity<f32>(c_out * m1)
+    let c2_b: Vec<f32> = Vec.with_capacity<f32>(c_out)
+    for i in 0..(c_out * c_in) { sk_w.push((i.to_f32() * 0.125f32) - 0.5f32) }
+    for i in 0..c_out { sk_b.push(i.to_f32() * 0.25f32 - 0.1f32) }
+    for i in 0..(m0 * c_in) { c0_w.push(i.to_f32() * 0.5f32 - 1.0f32) }
+    for i in 0..m0 { c0_b.push(i.to_f32() * 0.75f32 + 0.2f32) }
+    for i in 0..(m1 * m0 * 9u64) { c1_w.push(((i % 13u64).to_f32() * 0.0625f32) - 0.3f32) }
+    for i in 0..m1 { c1_b.push(i.to_f32() * 0.125f32 - 0.05f32) }
+    for i in 0..(c_out * m1) { c2_w.push(((i % 5u64).to_f32() * 0.2f32) - 0.4f32) }
+    for i in 0..c_out { c2_b.push(i.to_f32() * 0.3f32 - 0.2f32) }
+
+    let r = bsr_convert.reparam.fold_conv3xc(
+        sk_w.view_of(), sk_b.view_of(), c0_w.view_of(), c0_b.view_of(),
+        c1_w.view_of(), c1_b.view_of(), c2_w.view_of(), c2_b.view_of(),
+        c_out, c_in, m0, m1)
+
+    // Direct fp64 reference.
+    for o in 0..c_out {
+        let ref_b: f64 = 0.0f64
+        for m in 0..m1 {
+            ref_b += c2_w[o * m1 + m].to_f64() * c1_b[m].to_f64()
+        }
+        ref_b += c2_b[o].to_f64()
+        for i in 0..c_in {
+            for k in 0..9u64 {
+                let acc: f64 = 0.0f64
+                for m in 0..m1 {
+                    let inner: f64 = 0.0f64
+                    for mm in 0..m0 {
+                        inner += c1_w[((m * m0) + mm) * 9u64 + k].to_f64() * c0_w[mm * c_in + i].to_f64()
+                    }
+                    acc += c2_w[o * m1 + m].to_f64() * inner
+                }
+                let extra: f64 = if k == 4u64 { sk_w[o * c_in + i].to_f64() } else { 0.0f64 }
+                let want = (acc + extra).to_f32()
+                assert approx(r.weight[(o * c_in + i) * 9u64 + k], want, 1e-6f32)
+            }
+        }
+        // reference bias
+        let ref_b2: f64 = 0.0f64
+        for m in 0..m1 {
+            let b01m: f64 = 0.0f64
+            for mm in 0..m0 {
+                let wsum: f64 = 0.0f64
+                for k in 0..9u64 {
+                    wsum += c1_w[((m * m0) + mm) * 9u64 + k].to_f64()
+                }
+                b01m += wsum * c0_b[mm].to_f64()
+            }
+            b01m += c1_b[m].to_f64()
+            ref_b2 += c2_w[o * m1 + m].to_f64() * b01m
+        }
+        ref_b2 += c2_b[o].to_f64() + sk_b[o].to_f64()
+        assert approx(r.bias[o], ref_b2.to_f32(), 1e-6f32)
+        let _ = ref_b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swizzlers
+// ---------------------------------------------------------------------------
+
+test "swizzlers pack O4, O8, CONV1X1, WINOGRAD and TAIL layouts exactly" {
+    // VEC4_FP32
+    let v4 = bsr_convert.swizzle.pack_vec4_f32([1.0f32, -2.0f32, 3.5f32])
+    assert v4.dims[0u64] == 4u16 && v4.dims[1u64] == 1u16
+    assert v4.bytes.len() == 16u64
+    assert approx(bsr_convert.common.rd_f32(v4.bytes.view_of(), 0u64), 1.0f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(v4.bytes.view_of(), 4u64), -2.0f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(v4.bytes.view_of(), 8u64), 3.5f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(v4.bytes.view_of(), 12u64), 0.0f32, 1e-7f32)
+
+    // 5x5 weight with value = (oc*5 + ic)*9 + khw
+    let w: Vec<f32> = Vec.with_capacity<f32>(5u64 * 5u64 * 9u64)
+    for oc in 0..5u64 {
+        for ic in 0..5u64 {
+            for k in 0..9u64 {
+                w.push(((oc * 5u64 + ic) * 9u64 + k).to_f32())
+            }
+        }
+    }
+
+    // O4: [O/4][khw][I/4][4_in][4_out] FP16
+    let o4 = bsr_convert.swizzle.pack_conv3x3_o4_from(w.view_of(), 5u64, 5u64)
+    assert o4.dims[0u64] == 8u16 && o4.dims[1u64] == 8u16 && o4.dims[2u64] == 3u16 && o4.dims[3u64] == 3u16
+    assert o4.bytes.len() == 8u64 * 8u64 * 9u64 * 2u64
+    let o4_idx = ((((1u64 * 9u64 + 2u64) * 2u64 + 0u64) * 4u64 + 1u64) * 4u64 + 0u64) * 2u64
+    assert approx(rd_f16(o4.bytes.view_of(), o4_idx), f16v(191.0f32), 1e-6f32)
+    let o4_pad_idx = ((((1u64 * 9u64 + 2u64) * 2u64 + 1u64) * 4u64 + 1u64) * 4u64 + 0u64) * 2u64
+    assert approx(rd_f16(o4.bytes.view_of(), o4_pad_idx), 0.0f32, 1e-6f32)
+
+    // O8: [O/8][khw][I/4][4_in][8_out] FP16
+    let o8 = bsr_convert.swizzle.pack_conv3x3_o8_from(w.view_of(), 5u64, 5u64)
+    assert o8.dims[0u64] == 8u16 && o8.dims[1u64] == 8u16
+    assert o8.bytes.len() == 8u64 * 8u64 * 9u64 * 2u64
+    let o8_idx = ((((0u64 * 9u64 + 2u64) * 2u64 + 0u64) * 4u64 + 1u64) * 8u64 + 4u64) * 2u64
+    assert approx(rd_f16(o8.bytes.view_of(), o8_idx), f16v(191.0f32), 1e-6f32)
+    let o8_pad_idx = ((((0u64 * 9u64 + 2u64) * 2u64 + 1u64) * 4u64 + 1u64) * 8u64 + 7u64) * 2u64
+    assert approx(rd_f16(o8.bytes.view_of(), o8_pad_idx), 0.0f32, 1e-6f32)
+
+    // CONV1X1: [O/4][I/4][4_in][4_out] FP16
+    let w2d: Vec<f32> = Vec.with_capacity<f32>(25u64)
+    for oc in 0..5u64 {
+        for ic in 0..5u64 {
+            w2d.push((oc * 5u64 + ic).to_f32())
+        }
+    }
+    let c1 = bsr_convert.swizzle.pack_conv1x1_from(w2d.view_of(), 5u64, 5u64)
+    assert c1.dims[0u64] == 8u16 && c1.dims[1u64] == 8u16 && c1.dims[2u64] == 1u16
+    assert c1.bytes.len() == 8u64 * 8u64 * 2u64
+    let c1_idx = ((((1u64 * 2u64 + 0u64) * 4u64 + 1u64) * 4u64 + 0u64)) * 2u64
+    // oc=4, ic=1 -> w2d[4*5+1] = 21
+    assert approx(rd_f16(c1.bytes.view_of(), c1_idx), f16v(21.0f32), 1e-6f32)
+
+    // WINOGRAD: [16_uv][O/4][I/4][4_in][4_out] FP16; G g G^T for center delta.
+    let wg: Vec<f32> = Vec.filled<f32>(4u64 * 4u64 * 9u64, 0.0f32)
+    wg[(0u64 * 4u64 + 0u64) * 9u64 + 4u64] = 1.0f32
+    let win = bsr_convert.swizzle.pack_winograd_from(wg.view_of(), 4u64, 4u64)
+    assert win.dims[0u64] == 4u16 && win.dims[2u64] == 4u16 && win.dims[3u64] == 4u16
+    assert win.bytes.len() == 16u64 * 4u64 * 4u64 * 2u64
+    let want_u: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.25f32, -0.25f32, 0.0f32,
+        0.0f32, -0.25f32, 0.25f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for uv in 0..16u64 {
+        // oc4=0, ic4=0, il=0, ol=0 => element = uv * (1*1*4*4) + 0
+        let off = (uv * 16u64) * 2u64
+        assert approx(rd_f16(win.bytes.view_of(), off), f16v(want_u[uv]), 1e-6f32)
+    }
+
+    // TAIL_PIXSHUFFLE2X_RGBA: weight [4_subpx][khw][I/4][4_in][4_rgba] FP16 + bias 16 f32.
+    let tw: Vec<f32> = Vec.with_capacity<f32>(12u64 * 5u64 * 9u64)
+    let tb: Vec<f32> = Vec.with_capacity<f32>(12u64)
+    for src_c in 0..12u64 {
+        for ic in 0..5u64 {
+            for k in 0..9u64 {
+                tw.push(((src_c * 5u64 + ic) * 100u64 + k).to_f32())
+            }
+        }
+        tb.push(src_c.to_f32() * 0.5f32)
+    }
+    let tail = bsr_convert.swizzle.pack_tail_from(tw.view_of(), tb.view_of(), 5u64)
+    assert tail.dims[0u64] == 16u16 && tail.dims[1u64] == 8u16
+    assert tail.weight.len() == 4u64 * 9u64 * 8u64 * 4u64 * 2u64
+    assert tail.bias.len() == 64u64
+    // subpx=1, khw=2, ic=1 (ic4=0, il=1), rgba=2 -> src_c = 2*4+1 = 9, value = (9*5+1)*100+2 = 4602
+    let t_idx = ((((1u64 * 9u64 + 2u64) * 2u64 + 0u64) * 4u64 + 1u64) * 4u64 + 2u64) * 2u64
+    assert approx(rd_f16(tail.weight.view_of(), t_idx), f16v(4602.0f32), 1e-6f32)
+    // ic=5 is padding -> 0
+    let t_pad = ((((1u64 * 9u64 + 2u64) * 2u64 + 1u64) * 4u64 + 1u64) * 4u64 + 2u64) * 2u64
+    assert approx(rd_f16(tail.weight.view_of(), t_pad), 0.0f32, 1e-6f32)
+    // bias: [subpx][rgba]; alpha (rgba=3) is 1.0; rgb comes from tb[rgba*4 + subpx]
+    assert approx(bsr_convert.common.rd_f32(tail.bias.view_of(), (0u64 * 4u64 + 3u64) * 4u64), 1.0f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(tail.bias.view_of(), (2u64 * 4u64 + 3u64) * 4u64), 1.0f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(tail.bias.view_of(), (1u64 * 4u64 + 0u64) * 4u64), 0.5f32, 1e-7f32)
+    assert approx(bsr_convert.common.rd_f32(tail.bias.view_of(), (1u64 * 4u64 + 2u64) * 4u64), 4.5f32, 1e-7f32)
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler / aliasing / barrier masks
+// ---------------------------------------------------------------------------
+
+test "scheduler assigns alias groups and barrier masks matching reference" {
+    let m = bsr_convert.writer.new_model(bsr_format.ARCH_COMPACT_V1, 0u16, 16u8)
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(0u16, 4u16, 1u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_INPUT | bsr_format.SLOT_RAW_INPUT_RGBA8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(1u16, 4u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(2u16, 8u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(3u16, 4u16, 2u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_OUTPUT, 1u8))
+
+    let op0 = bsr_convert.writer.new_op(bsr_format.OP_INPUT_PREPROCESS, 0u16, 1u16)
+    let _ = bsr_convert.writer.add_op(mut m, move op0)
+    let op1 = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_DIRECT, 1u16, 2u16)
+    let _ = bsr_convert.writer.add_op(mut m, move op1)
+    let op2 = bsr_convert.writer.new_op(bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT, 2u16, 3u16)
+    op2.in_slot1 = 0u16
+    let _ = bsr_convert.writer.add_op(mut m, move op2)
+
+    let num_phys = bsr_convert.writer.assign_aliases_and_barriers(mut m)
+    assert num_phys == 3u16
+    assert m.slots[0u64].alias_group == 0u16
+    assert m.slots[1u64].alias_group == 1u16
+    assert m.slots[2u64].alias_group == 2u16
+    assert m.slots[3u64].alias_group == 1u16
+    assert m.slots[0u64].first_op == 0u16 && m.slots[0u64].last_op == 2u16
+    assert m.slots[1u64].first_op == 0u16 && m.slots[1u64].last_op == 1u16
+    assert m.slots[2u64].first_op == 1u16 && m.slots[2u64].last_op == 2u16
+    assert m.slots[3u64].first_op == 2u16 && m.slots[3u64].last_op == 2u16
+    assert m.ops[0u64].barrier_wait_mask == 0u32
+    assert m.ops[1u64].barrier_wait_mask == 2u32
+    assert m.ops[2u64].barrier_wait_mask == 4u32
+}
+
+// ---------------------------------------------------------------------------
+// Zone 2 metadata + canary round-trip through bsr_cpu
+// ---------------------------------------------------------------------------
+
+priv fn build_synthetic_with_canary() -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let cblob = bsr_convert.graph.build_synthetic_model([])?
+    let expected = bsr_convert.writer.compute_canary_expected(cblob.view_of())?
+    let spec = bsr_convert.writer.ModelMetadataSpec {
+        model_name: "bloodsr-synthetic-2x",
+        arch: "compact",
+        mode: "direct",
+        license: "MIT",
+        creator_attribution: "BloodSR Lab (synthetic test fixture)",
+        source_url: "https://example.invalid/synthetic",
+        source_sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        converter_version: "blood-bsr-convert-1",
+        has_canary: true,
+        canary_input_rgba8: bsr_convert.writer.canary_input_rgba8(),
+        canary_expected_rgba8: expected,
+        max_mae_lsb: 2.0f64,
+        max_abs_lsb: 16.0f64,
+    }
+    let meta = bsr_convert.writer.build_metadata_json(spec)
+    bsr_convert.graph.build_synthetic_model(meta.view_of())?
+}
+
+test "Zone 2 metadata JSON escapes strings and round-trips through std.json" {
+    let input = bsr_convert.writer.canary_input_rgba8()
+    let expected: Vec<u8> = Vec.filled<u8>(1024u64, 7u8)
+    let spec = bsr_convert.writer.ModelMetadataSpec {
+        model_name: "quote \" back \\ line\nend",
+        arch: "compact",
+        mode: "direct",
+        license: "MIT",
+        creator_attribution: "test",
+        source_url: "https://example.invalid/a?b=1&c=2",
+        source_sha256: "0011",
+        converter_version: "blood-bsr-convert-1",
+        has_canary: true,
+        canary_input_rgba8: input,
+        canary_expected_rgba8: expected,
+        max_mae_lsb: 2.0f64,
+        max_abs_lsb: 16.0f64,
+    }
+    let js = bsr_convert.writer.build_metadata_json(spec)
+    let root = std.json.Value.parse_bytes(js.view_of())?
+    match root.get("model_name")? {
+        .Str { value } => assert value == "quote \" back \\ line\nend",
+        _ => assert false,
+    }
+    match root.get("converter_version")? {
+        .Str { value } => assert value == "blood-bsr-convert-1",
+        _ => assert false,
+    }
+}
+
+test "synthetic model builds, parses and carries a verified Zone 2 canary" {
+    let blob = build_synthetic_with_canary()?
+    let model = bsr_format.parse_model(blob.view_of())?
+    assert model.header.arch_id == bsr_format.ARCH_COMPACT_V1
+    assert model.header.scale == 2u8
+    assert model.header.num_ops == 3u16
+    assert model.header.num_slots == 4u16
+    assert model.header.num_tensors == 5u16
+    assert model.header.num_phys_buffers == 3u16
+    assert model.header.required_features == bsr_format.REQUIRED_FEATURES_V1
+
+    let md = bsr_plan.get_model_metadata_parsed(blob.view_of(), model)?
+    assert md.model_name == "bloodsr-synthetic-2x"
+    assert md.license == "MIT"
+    assert md.creator_attribution == "BloodSR Lab (synthetic test fixture)"
+    assert md.source_url == "https://example.invalid/synthetic"
+    assert md.converter_version == "blood-bsr-convert-1"
+    assert md.has_license && md.has_attribution && md.has_source_url
+
+    let canary = bsr_plan.get_driver_canary_parsed(blob.view_of(), model)?
+    assert canary.version == 1u32
+    assert canary.input_width == 8u32 && canary.input_height == 8u32
+    assert canary.output_width == 16u32 && canary.output_height == 16u32
+    assert canary.input_rgba8.len() == 256u64
+    assert canary.expected_rgba8.len() == 1024u64
+    let want_in = bsr_convert.writer.canary_input_rgba8()
+    let ii: u64 = 0u64
+    while ii < 256u64 {
+        assert canary.input_rgba8[ii] == want_in[ii]
+        ii += 1u64
+    }
+    assert approx(canary.max_mae_lsb, 2.0f32, 1e-7f32)
+    assert approx(canary.max_abs_lsb, 16.0f32, 1e-7f32)
+
+    // CPU oracle run must reproduce the baked expected canary exactly.
+    let rgb = bsr_convert.writer.canary_input_rgb(canary.input_rgba8.view_of())
+    let cpu_out = bsr_cpu.run_rgba8(model, blob.view_of(), rgb.view_of(), 8u32, 8u32)?
+    assert cpu_out.len() == 1024u64
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        assert cpu_out[k] == canary.expected_rgba8[k]
+        k += 1u64
+    }
+}
+
+test "model with --no-canary metadata still parses" {
+    let m = bsr_convert.writer.new_model(bsr_format.ARCH_COMPACT_V1, 0u16, 16u8)
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(0u16, 4u16, 1u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_INPUT | bsr_format.SLOT_RAW_INPUT_RGBA8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(1u16, 4u16, 1u8, bsr_format.DTYPE_F16, 0u8, 1u8))
+    let _ = bsr_convert.writer.add_slot(mut m, bsr_convert.writer.new_slot(2u16, 4u16, 2u8, bsr_format.DTYPE_RGBA8_UNORM, bsr_format.SLOT_IS_OUTPUT, 1u8))
+    let spec = bsr_convert.writer.ModelMetadataSpec {
+        model_name: "no-canary",
+        arch: "compact",
+        mode: "direct",
+        license: "MIT",
+        creator_attribution: "test",
+        source_url: "https://example.invalid/x",
+        source_sha256: "00",
+        converter_version: "blood-bsr-convert-1",
+        has_canary: false,
+        canary_input_rgba8: Vec.new<u8>(),
+        canary_expected_rgba8: Vec.new<u8>(),
+        max_mae_lsb: 2.0f64,
+        max_abs_lsb: 16.0f64,
+    }
+    let meta = bsr_convert.writer.build_metadata_json(spec)
+    let pre = bsr_convert.writer.new_op(bsr_format.OP_INPUT_PREPROCESS, 0u16, 1u16)
+    pre.in_c = 3u16
+    pre.out_c = 3u16
+    pre.in_c_pad = 4u16
+    pre.out_c_pad = 4u16
+    let _ = bsr_convert.writer.add_op(mut m, move pre)
+    let _ = bsr_convert.writer.assign_aliases_and_barriers(mut m)
+    let blob = bsr_convert.writer.build_model(m, meta.view_of())?
+    let model = bsr_format.parse_model(blob.view_of())?
+    let md = bsr_plan.get_model_metadata_parsed(blob.view_of(), model)?
+    assert md.model_name == "no-canary"
+    let got = try { let _ = bsr_plan.get_driver_canary_parsed(blob.view_of(), model)?; false } catch { _ => true }
+    assert got
+}
+
+// ---------------------------------------------------------------------------
+// Generalized SPAN / Compact graph detection (custom widths/blocks/taps)
+// ---------------------------------------------------------------------------
+
+priv struct StBuilder {
+    pub header: str,
+    pub data: Vec<u8>,
+}
+
+priv fn st_new() -> StBuilder {
+    StBuilder { header: "{", data: Vec.new<u8>() }
+}
+
+priv fn st_add_f32(mut b: StBuilder, name: str, shape: [u64; 4], rank: u64, src: Vec<f32>) {
+    let start = b.data.len()
+    let i: u64 = 0u64
+    while i < src.len() {
+        push_u32(mut b.data, std.f32.to_bits(src[i]))
+        i += 1u64
+    }
+    let end = b.data.len()
+    if b.header.len() > 1u64 { b.header.push(",") }
+    b.header.push("\"")
+    b.header.push(name)
+    b.header.push("\":{\"dtype\":\"F32\",\"shape\":[")
+    let d: u64 = 0u64
+    while d < rank {
+        if d > 0u64 { b.header.push(",") }
+        std.text.push_u64(mut b.header, shape[d])
+        d += 1u64
+    }
+    b.header.push("],\"data_offsets\":[")
+    std.text.push_u64(mut b.header, start)
+    b.header.push(",")
+    std.text.push_u64(mut b.header, end)
+    b.header.push("]}")
+}
+
+priv fn st_finish(mut b: StBuilder) -> Vec<u8> {
+    b.header.push("}")
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 + b.header.len() + b.data.len())
+    push_u64(mut out, b.header.len())
+    push_bytes(mut out, b.header)
+    let i: u64 = 0u64
+    while i < b.data.len() {
+        out.push(b.data[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn fill_pattern(n: u64, scale: f32, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let unit = ((i * 37u64 + seed * 17u64 + 5u64) % 101u64).to_f32() / 50.0f32 - 1.0f32
+        out.push(unit * scale)
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_add_conv2d(mut b: StBuilder, base: str, c_out: u64, c_in: u64, scale: f32, seed: u64) {
+    let w = fill_pattern(c_out * c_in * 9u64, scale, seed)
+    st_add_f32(mut b, "${base}.weight", [c_out, c_in, 3u64, 3u64], 4u64, w)
+    let bias = fill_pattern(c_out, scale * 0.5f32, seed + 1u64)
+    st_add_f32(mut b, "${base}.bias", [c_out, 1u64, 1u64, 1u64], 1u64, bias)
+}
+
+// Unfolded SPAN Conv3XC: sk + branch0/1/2 (conv.0/1/2 or k0/k1/k2 aliases) with gain.
+priv fn st_add_conv3xc_named(
+    mut b: StBuilder,
+    prefix: str,
+    c_in: u64,
+    c_out: u64,
+    gain: u64,
+    scale: f32,
+    seed: u64,
+    b0: str,
+    b1: str,
+    b2: str,
+) {
+    let mid0 = c_in * gain
+    let mid1 = c_out * gain
+    let sk_w = fill_pattern(c_out * c_in, scale, seed)
+    st_add_f32(mut b, "${prefix}.sk.weight", [c_out, c_in, 1u64, 1u64], 4u64, sk_w)
+    let sk_b = fill_pattern(c_out, scale * 0.5f32, seed + 1u64)
+    st_add_f32(mut b, "${prefix}.sk.bias", [c_out, 1u64, 1u64, 1u64], 1u64, sk_b)
+    let c0_w = fill_pattern(mid0 * c_in, scale, seed + 2u64)
+    st_add_f32(mut b, "${prefix}.${b0}.weight", [mid0, c_in, 1u64, 1u64], 4u64, c0_w)
+    let c0_b = fill_pattern(mid0, scale * 0.5f32, seed + 3u64)
+    st_add_f32(mut b, "${prefix}.${b0}.bias", [mid0, 1u64, 1u64, 1u64], 1u64, c0_b)
+    let c1_w = fill_pattern(mid1 * mid0 * 9u64, scale, seed + 4u64)
+    st_add_f32(mut b, "${prefix}.${b1}.weight", [mid1, mid0, 3u64, 3u64], 4u64, c1_w)
+    let c1_b = fill_pattern(mid1, scale * 0.5f32, seed + 5u64)
+    st_add_f32(mut b, "${prefix}.${b1}.bias", [mid1, 1u64, 1u64, 1u64], 1u64, c1_b)
+    let c2_w = fill_pattern(c_out * mid1, scale, seed + 6u64)
+    st_add_f32(mut b, "${prefix}.${b2}.weight", [c_out, mid1, 1u64, 1u64], 4u64, c2_w)
+    let c2_b = fill_pattern(c_out, scale * 0.5f32, seed + 7u64)
+    st_add_f32(mut b, "${prefix}.${b2}.bias", [c_out, 1u64, 1u64, 1u64], 1u64, c2_b)
+}
+
+priv fn st_add_conv3xc(mut b: StBuilder, prefix: str, c_in: u64, c_out: u64, gain: u64, scale: f32, seed: u64) {
+    st_add_conv3xc_named(mut b, prefix, c_in, c_out, gain, scale, seed, "conv.0", "conv.1", "conv.2")
+}
+
+priv fn st_add_conv3xc_k(mut b: StBuilder, prefix: str, c_in: u64, c_out: u64, gain: u64, scale: f32, seed: u64) {
+    st_add_conv3xc_named(mut b, prefix, c_in, c_out, gain, scale, seed, "k0", "k1", "k2")
+}
+
+/// Builds a synthetic SPAN `.safetensors` checkpoint.
+/// - `taps`: 4 (standard SPAN), 3, 2 (lean), or 0 (no conv_cat; conv_2 feeds upsampler.0).
+/// - `plain`: true = already-folded plain 3x3 Conv2d weights (`prefix.weight`/`prefix.bias`),
+///   false = unfolded Conv3XC (`prefix.sk`, `prefix.conv.0/1/2`).
+priv fn make_span_safetensors_with(
+    nf: u64,
+    num_blocks: u64,
+    taps: u64,
+    plain: bool,
+    gain: u64,
+    scale: f32,
+    k_aliases: bool,
+) -> Vec<u8> {
+    let b = st_new()
+    if plain {
+        st_add_conv2d(mut b, "conv_1", nf, 3u64, scale, 1u64)
+    } else if k_aliases {
+        st_add_conv3xc_k(mut b, "conv_1", 3u64, nf, gain, scale, 1u64)
+    } else {
+        st_add_conv3xc(mut b, "conv_1", 3u64, nf, gain, scale, 1u64)
+    }
+    let blk: u64 = 0u64
+    while blk < num_blocks {
+        let id = blk + 1u64
+        let seed = 100u64 + blk * 32u64
+        if plain {
+            st_add_conv2d(mut b, "block_${id}.c1_r", nf, nf, scale, seed)
+            st_add_conv2d(mut b, "block_${id}.c2_r", nf, nf, scale, seed + 4u64)
+            st_add_conv2d(mut b, "block_${id}.c3_r", nf, nf, scale, seed + 8u64)
+        } else if k_aliases {
+            st_add_conv3xc_k(mut b, "block_${id}.c1_r", nf, nf, gain, scale, seed)
+            st_add_conv3xc_k(mut b, "block_${id}.c2_r", nf, nf, gain, scale, seed + 4u64)
+            st_add_conv3xc_k(mut b, "block_${id}.c3_r", nf, nf, gain, scale, seed + 8u64)
+        } else {
+            st_add_conv3xc(mut b, "block_${id}.c1_r", nf, nf, gain, scale, seed)
+            st_add_conv3xc(mut b, "block_${id}.c2_r", nf, nf, gain, scale, seed + 4u64)
+            st_add_conv3xc(mut b, "block_${id}.c3_r", nf, nf, gain, scale, seed + 8u64)
+        }
+        blk += 1u64
+    }
+    if plain {
+        st_add_conv2d(mut b, "conv_2", nf, nf, scale, 900u64)
+    } else if k_aliases {
+        st_add_conv3xc_k(mut b, "conv_2", nf, nf, gain, scale, 900u64)
+    } else {
+        st_add_conv3xc(mut b, "conv_2", nf, nf, gain, scale, 900u64)
+    }
+    if taps >= 2u64 {
+        let cw = fill_pattern(nf * nf * taps, scale, 950u64)
+        st_add_f32(mut b, "conv_cat.weight", [nf, nf * taps, 1u64, 1u64], 4u64, cw)
+        let cb = fill_pattern(nf, scale * 0.5f32, 951u64)
+        st_add_f32(mut b, "conv_cat.bias", [nf, 1u64, 1u64, 1u64], 1u64, cb)
+    }
+    let up_w = fill_pattern(12u64 * nf * 9u64, scale, 980u64)
+    st_add_f32(mut b, "upsampler.0.weight", [12u64, nf, 3u64, 3u64], 4u64, up_w)
+    let up_b = fill_pattern(12u64, scale * 0.5f32, 981u64)
+    st_add_f32(mut b, "upsampler.0.bias", [12u64, 1u64, 1u64, 1u64], 1u64, up_b)
+    st_finish(mut b)
+}
+
+priv fn make_span_safetensors(
+    nf: u64,
+    num_blocks: u64,
+    taps: u64,
+    plain: bool,
+    gain: u64,
+    scale: f32,
+) -> Vec<u8> {
+    make_span_safetensors_with(nf, num_blocks, taps, plain, gain, scale, false)
+}
+
+/// Builds a synthetic SRVGGNetCompact `.safetensors` checkpoint with `num_conv`
+/// hidden 3x3 convs (`body.0`, `body.2`, ..., `body.{2*num_conv+2}` tail) and mixed
+/// per-channel / broadcast PReLU slopes.
+priv fn make_compact_safetensors(nf: u64, num_conv: u64, scale: f32) -> Vec<u8> {
+    let b = st_new()
+    st_add_conv2d(mut b, "body.0", nf, 3u64, scale, 1u64)
+    // First PReLU: per-channel [num_feat].
+    let s0 = fill_pattern(nf, 0.25f32, 2u64)
+    st_add_f32(mut b, "body.1.weight", [nf, 1u64, 1u64, 1u64], 1u64, s0)
+    let h: u64 = 0u64
+    while h < num_conv {
+        let conv_idx = 2u64 + h * 2u64
+        st_add_conv2d(mut b, "body.${conv_idx}", nf, nf, scale, 10u64 + h * 10u64)
+        let prelu_idx = conv_idx + 1u64
+        if (h % 2u64) == 0u64 {
+            // Broadcast scalar slope [1].
+            let sb: Vec<f32> = Vec.with_capacity<f32>(1u64)
+            sb.push(0.125f32)
+            st_add_f32(mut b, "body.${prelu_idx}.weight", [1u64, 1u64, 1u64, 1u64], 1u64, sb)
+        } else {
+            let sc = fill_pattern(nf, 0.25f32, 20u64 + h)
+            st_add_f32(mut b, "body.${prelu_idx}.weight", [nf, 1u64, 1u64, 1u64], 1u64, sc)
+        }
+        h += 1u64
+    }
+    let tail_idx = 2u64 * num_conv + 2u64
+    st_add_conv2d(mut b, "body.${tail_idx}", 12u64, nf, scale, 900u64)
+    st_finish(mut b)
+}
+
+priv fn convert_with_canary(
+    tensors: Vec<bsr_convert.common.Tensor>,
+    arch: str,
+    mode: u8,
+) -> Vec<u8> fails { bsr_convert.common.ConvertError } {
+    let canary_mode: u8 = if mode == bsr_convert.graph.MODE_WINOGRAD {
+        bsr_convert.graph.MODE_DIRECT
+    } else {
+        mode
+    }
+    let canary_blob = bsr_convert.graph.convert_model(tensors, arch, canary_mode, [], bsr_convert.graph.default_norm())?
+    let expected = bsr_convert.writer.compute_canary_expected(canary_blob.view_of())?
+    let spec = bsr_convert.writer.ModelMetadataSpec {
+        model_name: "synthetic-custom-2x",
+        arch: arch.clone(),
+        mode: bsr_convert.graph.mode_name(mode),
+        license: "MIT",
+        creator_attribution: "BloodSR Lab (synthetic custom architecture test)",
+        source_url: "https://example.invalid/custom",
+        source_sha256: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        converter_version: "blood-bsr-convert-1",
+        has_canary: true,
+        canary_input_rgba8: bsr_convert.writer.canary_input_rgba8(),
+        canary_expected_rgba8: expected,
+        max_mae_lsb: 2.0f64,
+        max_abs_lsb: 16.0f64,
+    }
+    let meta = bsr_convert.writer.build_metadata_json(spec)
+    bsr_convert.graph.convert_model(tensors, arch, mode, meta.view_of(), bsr_convert.graph.default_norm())?
+}
+
+priv fn verify_parsed_canary(
+    blob: [u8],
+    want_arch: u16,
+    want_ops: u16,
+    want_phys: u16,
+) -> bsr_format.BsrModel fails { bsr_convert.common.ConvertError, bsr_format.ParseError, bsr_plan.CanaryError, bsr_cpu.CpuError } {
+    let model = bsr_format.parse_model(blob)?
+    assert model.header.arch_id == want_arch
+    assert model.header.scale == 2u8
+    assert model.header.num_ops == want_ops
+    assert model.header.num_phys_buffers == want_phys
+    assert model.header.required_features == bsr_format.REQUIRED_FEATURES_V1
+    let canary = bsr_plan.get_driver_canary_parsed(blob, model)?
+    let rgb = bsr_convert.writer.canary_input_rgb(canary.input_rgba8.view_of())
+    let cpu_out = bsr_cpu.run_rgba8(model, blob, rgb.view_of(), 8u32, 8u32)?
+    assert cpu_out.len() == 1024u64
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        assert cpu_out[k] == canary.expected_rgba8[k]
+        k += 1u64
+    }
+    model
+}
+
+priv fn make_span_tensors(nf: u64, blocks: u64, taps: u64, plain: bool, gain: u64) -> Vec<bsr_convert.common.Tensor> fails { bsr_convert.common.ConvertError } {
+    let st = make_span_safetensors(nf, blocks, taps, plain, gain, 0.02f32)
+    bsr_convert.safetensors.parse_safetensors(st.view_of())?
+}
+
+test "SPAN 32ch x 4 blocks 4-tap unfolded converts in direct and o8 with valid canary" {
+    let tensors = make_span_tensors(32u64, 4u64, 4u64, false, 2u64)?
+    assert (bsr_convert.graph.detect_arch(tensors)?) == "span"
+
+    let blob_direct = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_DIRECT)?
+    let model_direct = verify_parsed_canary(blob_direct.view_of(), bsr_format.ARCH_SPAN_V1, 20u16, 6u16)?
+    assert model_direct.header.num_ops == 20u16
+    assert model_direct.header.metadata_size > 0u32
+
+    let blob_o8 = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_O8)?
+    let model_o8 = verify_parsed_canary(blob_o8.view_of(), bsr_format.ARCH_SPAN_V1, 20u16, 6u16)?
+    // O8 output width must be the exact feature width (32 is a multiple of 8).
+    assert model_o8.slots[0u64].channels_padded == 4u16
+    assert model_o8.ops[1u64].out_c_pad == 32u16
+}
+
+test "SPAN 32ch x 4 blocks 2-tap lean conv_cat drops ops and physical buffers" {
+    let tensors4 = make_span_tensors(32u64, 4u64, 4u64, false, 2u64)?
+    let blob4 = convert_with_canary(tensors4, "span", bsr_convert.graph.MODE_O8)?
+    let m4 = bsr_format.parse_model(blob4.view_of())?
+
+    let tensors2 = make_span_tensors(32u64, 4u64, 2u64, false, 2u64)?
+    let blob2 = convert_with_canary(tensors2, "span", bsr_convert.graph.MODE_O8)?
+    let m2 = verify_parsed_canary(blob2.view_of(), bsr_format.ARCH_SPAN_V1, 18u16, 4u16)?
+    assert m2.header.num_phys_buffers < m4.header.num_phys_buffers
+    assert blob2.len() < blob4.len()
+}
+
+test "SPAN 24ch x 5 blocks 4-tap plain folded 3x3 weights converts in o8" {
+    let tensors = make_span_tensors(24u64, 5u64, 4u64, true, 1u64)?
+    assert (bsr_convert.graph.detect_arch(tensors)?) == "span"
+    let blob = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_O8)?
+    let model = verify_parsed_canary(blob.view_of(), bsr_format.ARCH_SPAN_V1, 23u16, 6u16)?
+    assert model.ops[1u64].out_c_pad == 24u16
+    assert model.ops[1u64].act_kind == bsr_format.ACT_NONE
+}
+
+test "SPAN 24ch x 3 blocks 3-tap and 32ch x 4 blocks no-conv_cat paths convert" {
+    let tensors3 = make_span_tensors(24u64, 3u64, 3u64, false, 2u64)?
+    let blob3 = convert_with_canary(tensors3, "span", bsr_convert.graph.MODE_O8)?
+    let m3 = verify_parsed_canary(blob3.view_of(), bsr_format.ARCH_SPAN_V1, 16u16, 5u16)?
+    assert m3.ops[1u64].out_c_pad == 24u16
+
+    let tensors_nc = make_span_tensors(32u64, 4u64, 0u64, false, 2u64)?
+    let blob_nc = convert_with_canary(tensors_nc, "span", bsr_convert.graph.MODE_O8)?
+    let m_nc = verify_parsed_canary(blob_nc.view_of(), bsr_format.ARCH_SPAN_V1, 16u16, 3u16)?
+    // Without conv_cat, the tail consumes conv_2's output directly.
+    let last = m_nc.ops[m_nc.ops.len() - 1u64]
+    assert last.in_slot0 == m_nc.ops[m_nc.ops.len() - 2u64].out_slot
+}
+
+test "Compact 32ch x 8 convs with per-channel and broadcast PReLU converts in o8" {
+    let st = make_compact_safetensors(32u64, 8u64, 0.02f32)
+    let tensors = bsr_convert.safetensors.parse_safetensors(st.view_of())?
+    assert (bsr_convert.graph.detect_arch(tensors)?) == "compact"
+    let blob = convert_with_canary(tensors, "compact", bsr_convert.graph.MODE_O8)?
+    let model = verify_parsed_canary(blob.view_of(), bsr_format.ARCH_COMPACT_V1, 11u16, 3u16)?
+    assert model.ops[1u64].out_c_pad == 32u16
+    assert model.ops[1u64].act_kind == bsr_format.ACT_PRELU
+    // body.1 PReLU is per-channel; body.3 PReLU is broadcast.
+    assert model.tensors[model.ops[1u64].aux_param_tid.to_u64()].byte_size == 128u32
+    assert model.tensors[model.ops[2u64].aux_param_tid.to_u64()].byte_size == 128u32
+}
+
+test "SPAN 32ch x 4 blocks and Compact 32ch x 8 winograd blobs parse with direct-equivalent canary" {
+    // SPAN 32ch x 4 blocks 4-tap unfolded in Winograd mode: block/cat 32->32 winograd ops.
+    let span_t = make_span_tensors(32u64, 4u64, 4u64, false, 2u64)?
+    let span_direct = convert_with_canary(span_t, "span", bsr_convert.graph.MODE_DIRECT)?
+    let span_direct_model = bsr_format.parse_model(span_direct.view_of())?
+    let span_expected = bsr_plan.get_driver_canary_parsed(span_direct.view_of(), span_direct_model)?
+    let span_wino = convert_with_canary(span_t, "span", bsr_convert.graph.MODE_WINOGRAD)?
+    let span_wino_model = bsr_format.parse_model(span_wino.view_of())?
+    assert span_wino_model.header.arch_id == bsr_format.ARCH_SPAN_V1
+    assert (span_wino_model.header.flags & bsr_format.FLAG_HAS_WINOGRAD) != 0u16
+    assert span_wino_model.header.num_ops == 20u16
+    assert span_wino_model.header.num_phys_buffers == 7u16
+    assert span_wino_model.ops[2u64].opcode == bsr_format.OP_CONV3X3_WINOGRAD_F2X2
+    let span_wino_expected = bsr_plan.get_driver_canary_parsed(span_wino.view_of(), span_wino_model)?
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        assert span_wino_expected.expected_rgba8[k] == span_expected.expected_rgba8[k]
+        k += 1u64
+    }
+
+    // Compact 32ch x 8 convs in Winograd mode.
+    let st = make_compact_safetensors(32u64, 8u64, 0.02f32)
+    let compact_t = bsr_convert.safetensors.parse_safetensors(st.view_of())?
+    let compact_direct = convert_with_canary(compact_t, "compact", bsr_convert.graph.MODE_DIRECT)?
+    let compact_direct_model = bsr_format.parse_model(compact_direct.view_of())?
+    let compact_expected = bsr_plan.get_driver_canary_parsed(compact_direct.view_of(), compact_direct_model)?
+    let compact_wino = convert_with_canary(compact_t, "compact", bsr_convert.graph.MODE_WINOGRAD)?
+    let compact_wino_model = bsr_format.parse_model(compact_wino.view_of())?
+    assert compact_wino_model.header.arch_id == bsr_format.ARCH_COMPACT_V1
+    assert compact_wino_model.header.num_ops == 11u16
+    assert compact_wino_model.header.num_phys_buffers == 4u16
+    assert compact_wino_model.ops[2u64].opcode == bsr_format.OP_CONV3X3_WINOGRAD_F2X2
+    let compact_wino_expected = bsr_plan.get_driver_canary_parsed(compact_wino.view_of(), compact_wino_model)?
+    let j: u64 = 0u64
+    while j < 1024u64 {
+        assert compact_wino_expected.expected_rgba8[j] == compact_expected.expected_rgba8[j]
+        j += 1u64
+    }
+}
+
+priv fn pkl_int(mut v: Vec<u8>, n: u64) {
+    if n <= 255u64 {
+        v.push(0x4Bu8) // BININT1
+        v.push(n.to_u8())
+    } else if n <= 65535u64 {
+        v.push(0x4Du8) // BININT2
+        push_u16(mut v, n.to_u16())
+    } else {
+        v.push(0x4Au8) // BININT
+        push_u32(mut v, n.to_u32())
+    }
+}
+
+priv fn pkl_shape_tuple(mut v: Vec<u8>, shape: [u64; 4], rank: u64) {
+    v.push(0x28u8) // MARK
+    let d: u64 = 0u64
+    while d < rank {
+        pkl_int(mut v, shape[d])
+        d += 1u64
+    }
+    v.push(0x74u8) // TUPLE
+}
+
+priv fn pkl_stride_tuple(mut v: Vec<u8>, shape: [u64; 4], rank: u64) {
+    let strides: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+    let stride: u64 = 1u64
+    let d: u64 = rank
+    while d > 0u64 {
+        d -= 1u64
+        strides[d] = stride
+        stride = stride * shape[d]
+    }
+    v.push(0x28u8) // MARK
+    let k: u64 = 0u64
+    while k < rank {
+        pkl_int(mut v, strides[k])
+        k += 1u64
+    }
+    v.push(0x74u8) // TUPLE
+}
+
+priv fn pkl_tensor_entry(mut v: Vec<u8>, storage_key: str, shape: [u64; 4], rank: u64) {
+    pkl_global(mut v, "torch._utils", "_rebuild_tensor_v2")
+    v.push(0x28u8) // MARK args
+    // persistent storage id: ('storage', torch.FloatStorage, key, 'cpu', 0)
+    v.push(0x28u8) // MARK
+    pkl_str(mut v, "storage")
+    pkl_global(mut v, "torch", "FloatStorage")
+    pkl_str(mut v, storage_key)
+    pkl_str(mut v, "cpu")
+    pkl_int(mut v, 0u64)
+    v.push(0x74u8) // TUPLE persistent id
+    v.push(0x51u8) // BINPERSID
+    pkl_int(mut v, 0u64) // storage_offset
+    pkl_shape_tuple(mut v, shape, rank)
+    pkl_stride_tuple(mut v, shape, rank)
+    v.push(0x89u8) // NEWFALSE (requires_grad)
+    pkl_global(mut v, "collections", "OrderedDict")
+    v.push(0x29u8) // EMPTY_TUPLE
+    v.push(0x52u8) // REDUCE -> OrderedDict()
+    v.push(0x74u8) // TUPLE args
+    v.push(0x52u8) // REDUCE _rebuild_tensor_v2
+}
+
+/// Serializes parsed tensors into a modern PyTorch ZIP `.pth` archive
+/// (`archive/data.pkl`, `archive/byteorder`, `archive/data/<i>`).
+priv fn make_pth_from_tensors(tensors: Vec<bsr_convert.common.Tensor>) -> Vec<u8> {
+    let pkl: Vec<u8> = Vec.new<u8>()
+    pkl.push(0x80u8)
+    pkl.push(2u8) // PROTO 2
+    pkl.push(0x7Du8) // EMPTY_DICT
+    pkl.push(0x28u8) // MARK
+    let storage_specs: Vec<ZipSpec> = Vec.new<ZipSpec>()
+    let idx: u64 = 0u64
+    while idx < tensors.len() {
+        let t = tensors[idx]
+        let key = ""
+        std.text.push_u64(mut key, idx)
+        pkl_str(mut pkl, t.name)
+        pkl_tensor_entry(mut pkl, key, t.shape, t.rank)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(t.data.len() * 4u64)
+        let j: u64 = 0u64
+        while j < t.data.len() {
+            push_u32(mut payload, std.f32.to_bits(t.data[j]))
+            j += 1u64
+        }
+        let plen = payload.len()
+        storage_specs.push(ZipSpec {
+            name: "archive/data/${key}",
+            payload: payload,
+            comp_size: plen,
+            uncomp_size: plen,
+            method: 0u16,
+        })
+        idx += 1u64
+    }
+    pkl.push(0x75u8) // SETITEMS
+    pkl.push(0x2Eu8) // STOP
+    let specs: Vec<ZipSpec> = Vec.new<ZipSpec>()
+    let plen = pkl.len()
+    specs.push(ZipSpec { name: "archive/data.pkl", payload: pkl, comp_size: plen, uncomp_size: plen, method: 0u16 })
+    let bo = bsr_convert.common.copy_bytes(b"little")
+    let blen = bo.len()
+    specs.push(ZipSpec { name: "archive/byteorder", payload: bo, comp_size: blen, uncomp_size: blen, method: 0u16 })
+    for sp in move storage_specs {
+        specs.push(sp)
+    }
+    make_zip(specs)
+}
+
+test "plain folded SPAN 8ch x 2 blocks (4-tap) converts from modern .pth identically to .safetensors" {
+    let st_blob = make_span_safetensors(8u64, 2u64, 4u64, true, 1u64, 0.02f32)
+    let st_tensors = bsr_convert.safetensors.parse_safetensors(st_blob.view_of())?
+    let st_bsr = convert_with_canary(st_tensors, "span", bsr_convert.graph.MODE_O8)?
+    let st_model = verify_parsed_canary(st_bsr.view_of(), bsr_format.ARCH_SPAN_V1, 14u16, 5u16)?
+
+    let pth_blob = make_pth_from_tensors(st_tensors)
+    let pth_tensors = bsr_convert.pth_zip.load_pth_tensors(pth_blob.view_of())?
+    assert pth_tensors.len() == st_tensors.len()
+    let pth_bsr = convert_with_canary(pth_tensors, "span", bsr_convert.graph.MODE_O8)?
+    let pth_model = verify_parsed_canary(pth_bsr.view_of(), bsr_format.ARCH_SPAN_V1, 14u16, 5u16)?
+    assert pth_model.header.weight_crc32c == st_model.header.weight_crc32c
+    assert pth_model.header.metadata_crc32c == st_model.header.metadata_crc32c
+}
+
+test "SPAN accepts k0/k1/k2 Conv3XC branch aliases" {
+    let st = make_span_safetensors_with(8u64, 2u64, 4u64, false, 2u64, 0.02f32, true)
+    let tensors = bsr_convert.safetensors.parse_safetensors(st.view_of())?
+    assert (bsr_convert.graph.detect_arch(tensors)?) == "span"
+    let blob = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_O8)?
+    let _ = verify_parsed_canary(blob.view_of(), bsr_format.ARCH_SPAN_V1, 14u16, 5u16)?
+}
+
+test "SPAN/Compact reject o8 on num_feat not divisible by 8 with clear errors" {
+    let span_t = make_span_tensors(28u64, 3u64, 2u64, true, 1u64)?
+    // 28 is a multiple of 4, so O4 direct packing must still work.
+    let span_direct = convert_with_canary(span_t, "span", bsr_convert.graph.MODE_DIRECT)?
+    let span_direct_model = bsr_format.parse_model(span_direct.view_of())?
+    assert span_direct_model.ops[1u64].out_c_pad == 28u16
+
+    let span_msg = try {
+        let _ = bsr_convert.graph.convert_model(span_t, "span", bsr_convert.graph.MODE_O8, [], bsr_convert.graph.default_norm())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert span_msg.contains("num_feat=28")
+    assert span_msg.contains("multiple of 8")
+    assert span_msg.contains("o8")
+
+    let st = make_compact_safetensors(28u64, 4u64, 0.02f32)
+    let compact_t = bsr_convert.safetensors.parse_safetensors(st.view_of())?
+    let compact_msg = try {
+        let _ = bsr_convert.graph.convert_model(compact_t, "compact", bsr_convert.graph.MODE_O8, [], bsr_convert.graph.default_norm())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert compact_msg.contains("num_feat=28")
+    assert compact_msg.contains("multiple of 8")
+
+    // 30 is not a multiple of 4 at all.
+    let bad_t = make_span_tensors(30u64, 3u64, 2u64, true, 1u64)?
+    let bad_msg = try {
+        let _ = bsr_convert.graph.convert_model(bad_t, "span", bsr_convert.graph.MODE_DIRECT, [], bsr_convert.graph.default_norm())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert bad_msg.contains("num_feat=30")
+    assert bad_msg.contains("multiple of 4")
+
+    // 5 conv_cat taps are rejected cleanly.
+    let tap_t = make_span_tensors(32u64, 3u64, 5u64, false, 2u64)?
+    let tap_msg = try {
+        let _ = bsr_convert.graph.convert_model(tap_t, "span", bsr_convert.graph.MODE_O8, [], bsr_convert.graph.default_norm())?
+        ""
+    } catch {
+        e => e.message.clone()
+    }
+    assert tap_msg.contains("5 skip taps")
+    assert tap_msg.contains("2, 3 or 4")
+}

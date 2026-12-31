@@ -1,0 +1,122 @@
+---
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Live Zone 2 metadata read at build time from the tracked MIT demo models (no network).
+// Prefer the default CourSPAN 2x S2 model, falling back to the synthetic fixture.
+let inspectedModel = "courspan_32ch_4b_2tap_s2.bsr";
+let zone2Json = "{}";
+try {
+  const modelNames = ["courspan_32ch_4b_2tap_s2.bsr", "bloodsr-synthetic-2x.bsr"];
+  let modelPath: string | undefined;
+  let matchedName = inspectedModel;
+  for (const name of modelNames) {
+    const candidates = [
+      path.resolve(process.cwd(), `public/models/${name}`),
+      path.resolve(process.cwd(), `site/public/models/${name}`),
+      fileURLToPath(new URL(`../../public/models/${name}`, import.meta.url)),
+    ];
+    const found = candidates.find((p) => fs.existsSync(p));
+    if (found) {
+      modelPath = found;
+      matchedName = name;
+      break;
+    }
+  }
+  if (!modelPath) throw new Error("site/public/models/courspan_32ch_4b_2tap_s2.bsr not found (run scripts/sync_site_assets.sh)");
+  inspectedModel = matchedName;
+  const buf = fs.readFileSync(modelPath);
+  const metaOffset = Number(buf.readBigUInt64LE(64));
+  const metaSize = buf.readUInt32LE(72);
+  const raw = buf.subarray(metaOffset, metaOffset + metaSize).toString("utf8");
+  zone2Json = JSON.stringify(JSON.parse(raw), null, 2);
+} catch (err) {
+  zone2Json = `// Zone 2 metadata unavailable: ${err instanceof Error ? err.message : String(err)}`;
+}
+---
+
+<section id="format">
+  <div class="sec-head">
+    <h2>02 / .bsr v1 Format</h2>
+    <span class="sec-note">16 KiB page-aligned &middot; F16/F32 sub-slabs &middot; driver canary &middot; CRC32C</span>
+  </div>
+
+  <div class="zone-bar" role="tablist" aria-label="BSR zones">
+    <button class="zone-cell" type="button" role="tab" data-zone="0" aria-selected="true" aria-controls="zone-panel-0">
+      <strong>Zone 0 &middot; Control</strong><span>128 B header, slots, tensors, ops</span>
+    </button>
+    <button class="zone-cell" type="button" role="tab" data-zone="1" aria-selected="false" aria-controls="zone-panel-1">
+      <strong>Zone 1 &middot; Weight Slab</strong><span>F16 weights + F32 params sub-slabs</span>
+    </button>
+    <button class="zone-cell" type="button" role="tab" data-zone="2" aria-selected="false" aria-controls="zone-panel-2">
+      <strong>Zone 2 &middot; Provenance</strong><span>license / creator / source JSON &middot; 8&times;8 driver canary</span>
+    </button>
+  </div>
+
+  <div class="zone-panel" id="zone-panel-0" role="tabpanel" data-zone-panel="0">
+    <div class="tab-row" role="tablist" aria-label="Struct views">
+      <button class="tab" type="button" role="tab" data-struct="header" aria-selected="true">BsrHeader (128 B)</button>
+      <button class="tab" type="button" role="tab" data-struct="op" aria-selected="false">OpDesc (64 B)</button>
+      <button class="tab" type="button" role="tab" data-struct="push" aria-selected="false">PushConstants (64 B)</button>
+    </div>
+
+    <div class="code-box">
+      <div class="code-top">
+        <span id="structLabel">docs/BSR_FORMAT_SPEC.md</span>
+        <button class="btn-ghost" type="button" id="copyStruct">Copy</button>
+      </div>
+      <pre id="structCode"></pre>
+    </div>
+  </div>
+
+  <div class="zone-panel" id="zone-panel-1" role="tabpanel" data-zone-panel="1" hidden>
+    <div class="code-box">
+      <div class="code-top">
+        <span>Zone 1 &middot; F16_WEIGHTS / F32_PARAMS sub-slabs (example: bloodsr-synthetic-2x.bsr)</span>
+        <button class="btn-ghost" type="button" id="copyZone1">Copy</button>
+      </div>
+      <pre id="zone1Code"></pre>
+    </div>
+  </div>
+
+  <div class="zone-panel" id="zone-panel-2" role="tabpanel" data-zone-panel="2" hidden>
+    <div class="code-box">
+      <div class="code-top">
+        <span>Zone 2 &middot; {inspectedModel} metadata (live from file)</span>
+        <button class="btn-ghost" type="button" id="copyZone2">Copy</button>
+      </div>
+      <pre id="zone2Code">{zone2Json}</pre>
+    </div>
+  </div>
+
+  <div class="calc-grid">
+    <label class="field">Model
+      <select id="calcModel">
+        <option value="span">SPAN (32ch, 4 bufs)</option>
+        <option value="compact">Compact (64ch, 3 bufs)</option>
+      </select>
+    </label>
+    <label class="field">Input W
+      <input id="calcW" type="number" min="64" max="2048" step="1" value="424" />
+    </label>
+    <label class="field">Input H
+      <input id="calcH" type="number" min="64" max="2048" step="1" value="600" />
+    </label>
+    <label class="field">Max tile (px)
+      <select id="calcTile">
+        <option value="0">Full-frame</option>
+        <option value="256">256</option>
+        <option value="512">512</option>
+      </select>
+    </label>
+  </div>
+  <div class="kv-list" style="margin-top:16px;">
+    <div class="kv"><span>Estimated FP16 activation arena</span><span id="calcOut">—</span></div>
+    <div class="kv"><span>Tile grid</span><span id="calcGrid">—</span></div>
+  </div>
+</section>
+
+<script>
+  import "../scripts/inspector";
+</script>

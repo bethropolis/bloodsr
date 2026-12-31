@@ -1,0 +1,7 @@
+// Pure .bsr v1 parser, validator, arena planner, and overlap-tile planner.
+// INVARIANT: caps: [] — zero host I/O, zero network, zero FFI.
+Package {
+    name: "bsr_format"
+    caps: []
+    deps: []
+}

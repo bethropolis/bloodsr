@@ -1,0 +1,94 @@
+namespace bsr_format
+
+test "CRC32C Castagnoli check value matches standard vector" {
+    assert crc32c(b"123456789") == 0xE3069283u32
+    assert crc32c([]) == 0u32
+    assert crc32c_update(0xFFFFFFFFu32, b"123") == crc32c_update(0xFFFFFFFFu32, b"123")
+}
+
+priv fn check_tiles(img_w: u32, img_h: u32, max_tile_px: u32, halo_px: u32, align_px: u32) {
+    let tiles = plan_tiles(img_w, img_h, max_tile_px, halo_px, align_px)
+    assert tiles.len() > 0u64
+    let counts: Vec<u32> = Vec.filled<u32>(img_w.to_u64() * img_h.to_u64(), 0u32)
+    for t in tiles {
+        assert t.valid_w > 0u32 && t.valid_h > 0u32
+        assert t.valid_x_off + t.valid_w <= t.in_w
+        assert t.valid_y_off + t.valid_h <= t.in_h
+        // Exact halo crop (clamped at image boundaries)
+        let want_x0 = if t.dst_x > halo_px { t.dst_x - halo_px } else { 0u32 }
+        let want_y0 = if t.dst_y > halo_px { t.dst_y - halo_px } else { 0u32 }
+        let rx = t.dst_x + t.valid_w + halo_px
+        let ry = t.dst_y + t.valid_h + halo_px
+        let want_x1 = if rx < img_w { rx } else { img_w }
+        let want_y1 = if ry < img_h { ry } else { img_h }
+        assert t.in_x == want_x0
+        assert t.in_y == want_y0
+        assert t.in_x + t.in_w == want_x1
+        assert t.in_y + t.in_h == want_y1
+        assert t.valid_x_off == t.dst_x - t.in_x
+        assert t.valid_y_off == t.dst_y - t.in_y
+        assert t.in_x + t.in_w <= img_w && t.in_y + t.in_h <= img_h
+        // Read region stays within max_tile + 2*halo
+        let limit = max_tile_px + 2u32 * halo_px
+        assert t.in_w <= limit && t.in_h <= limit
+        let y: u32 = 0u32
+        while y < t.valid_h {
+            let x: u32 = 0u32
+            while x < t.valid_w {
+                let px = t.dst_x + x
+                let py = t.dst_y + y
+                let idx = py.to_u64() * img_w.to_u64() + px.to_u64()
+                counts[idx] = counts[idx] + 1u32
+                x += 1u32
+            }
+            y += 1u32
+        }
+    }
+    for c in counts {
+        assert c == 1u32
+    }
+}
+
+test "TilePlan covers every pixel once with exact halo cropping across odd dimensions" {
+    let dims = [
+        (17u32, 19u32, 16u32, 4u32, 4u32),
+        (17u32, 19u32, 256u32, 24u32, 4u32),
+        (225u32, 318u32, 128u32, 24u32, 4u32),
+        (424u32, 600u32, 256u32, 20u32, 4u32),
+        (1000u32, 1415u32, 256u32, 24u32, 4u32),
+        (37u32, 1u32, 8u32, 3u32, 1u32),
+        (1u32, 37u32, 8u32, 3u32, 1u32),
+    ]
+    for cfg in dims {
+        check_tiles(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4)
+    }
+}
+
+test "Arena planner groups aliases, takes max size, and 256-byte aligns" {
+    let slots: Vec<SlotDesc> = [
+        SlotDesc { slot_id: 0u16, channels_padded: 4u16, scale_num: 1u8, dtype: DTYPE_RGBA8_UNORM, flags: SLOT_IS_INPUT, spatial_mult: 1u8, alias_group: 0u16 },
+        SlotDesc { slot_id: 1u16, channels_padded: 48u16, scale_num: 1u8, dtype: DTYPE_F16, flags: 0u8, spatial_mult: 1u8, alias_group: 1u16 },
+        SlotDesc { slot_id: 2u16, channels_padded: 16u16, scale_num: 1u8, dtype: DTYPE_F16, flags: 0u8, spatial_mult: 1u8, alias_group: 0u16 },
+        SlotDesc { slot_id: 3u16, channels_padded: 4u16, scale_num: 2u8, dtype: DTYPE_RGBA8_UNORM, flags: SLOT_IS_OUTPUT, spatial_mult: 1u8, alias_group: 1u16 },
+    ]
+    let sizes: Vec<SlotDesc> = slots
+    let plan = plan_activation_arena(sizes.view_of(), 10u64, 6u64, 2u64)
+    assert plan.buffers.len() == 2u64
+    // group 0 max: 16ch f16 * 10*6*2 = 1920 bytes -> padded 2048
+    // group 1 max: 48ch f16 * 10*6*2 = 5760 bytes (output 2x RGBA8 is 960 bytes) -> padded 5888
+    assert plan.buffers[0].offset == 0u64
+    assert plan.buffers[0].byte_size == 1920u64
+    assert plan.buffers[1].offset == 2048u64
+    assert plan.buffers[1].byte_size == 5760u64
+    assert plan.total_bytes == 2048u64 + 5888u64
+}
+
+test "Winograd workspace byte size rounds odd dimensions to 2x2 tiles" {
+    let s = SlotDesc { slot_id: 0u16, channels_padded: 48u16, scale_num: 1u8, dtype: DTYPE_F16, flags: SLOT_WINOGRAD_WS, spatial_mult: 4u8, alias_group: 0u16 }
+    // 225x318 -> TW=113, TH=159, tiles=17967, 16 bins, 48 ch, 2 bytes
+    assert slot_byte_size(s, 225u64, 318u64) == 17967u64 * 16u64 * 48u64 * 2u64
+    // 223x317 -> TW=112, TH=159
+    assert slot_byte_size(s, 223u64, 317u64) == 112u64 * 159u64 * 16u64 * 48u64 * 2u64
+    // even 256x256 matches 4x feature map
+    assert slot_byte_size(s, 256u64, 256u64) == 256u64 * 256u64 * 4u64 * 48u64 * 2u64
+}

@@ -1,0 +1,49 @@
+---
+import { courspanModel, syntheticModel } from "../data/metrics";
+---
+
+<section id="sdk">
+  <div class="sec-head">
+    <h2>04 / Architecture &amp; Targets</h2>
+    <span class="sec-note">Standalone core &middot; pluggable backends</span>
+  </div>
+
+  <div class="arch-grid">
+    <div class="arch-col">
+      <h3>Pure Core (caps: [])</h3>
+      <p>bsr_format, bsr_plan, and bsr_cpu. Zero I/O, zero network, shared verbatim across native and wasm32-unknown-unknown.</p>
+    </div>
+    <div class="arch-col">
+      <h3>Native Vulkan</h3>
+      <p>Dynamic libvulkan.so shim using BDA, 64 B push constants, FP16 storage, FP32 accumulation, sync2 barriers, and VkPipelineCache.</p>
+    </div>
+    <div class="arch-col">
+      <h3>WebGPU + WASM</h3>
+      <p>Five native WGSL shaders with storage bindings and override constants. Automatic f32 fallback when shader-f16 is missing.</p>
+    </div>
+    <div class="arch-col">
+      <h3>Models &amp; Format</h3>
+      <p>The default demo model is <strong>{courspanModel.label}</strong> ({courspanModel.sizeLabel}); the synthetic fixture is {syntheticModel.sizeLabel} ({syntheticModel.name}). Convert your own checkpoints with <code>bsr_convert</code> and drop the <code>.bsr</code> here. Zone 2 carries <code>license</code>, <code>creator_attribution</code>, and <code>source_url</code>.</p>
+    </div>
+  </div>
+
+  <pre class="arch-snippet"><code>// Native C ABI (sdk/c_abi/bloodsr.h -> libbloodsr.so)
+BsrConfig cfg = BSR_CONFIG_INIT;
+BsrEngine *engine = bsr_engine_create(&amp;cfg, &amp;status);
+BsrModel *model = NULL;
+bsr_model_load_file(engine, model_path, &amp;model);
+bsr_upscale_rgba8(engine, model, rgba_in, w, h, rgba_out, cap, &amp;out_w, &amp;out_h);
+
+// Web SDK (@bloodsr/web)
+const client = await Bloodsr.create();
+await client.loadModel(bytes);
+const res = await client.upscaleRGBA(rgba, w, h);</code></pre>
+
+  <p class="footnote">
+    CourSPAN 2× weights and model card:
+    <a href="https://huggingface.co/Bethro/CourSPAN-2x-32ch-4b" target="_blank" rel="noreferrer">huggingface.co/Bethro/CourSPAN-2x-32ch-4b</a>
+    (MIT). Converter: <code>app/bsr_convert</code>; format:
+    <code>docs/BSR_FORMAT_SPEC.md</code>; embedding guide:
+    <code>docs/CONSUMER_INTEGRATION.md</code>.
+  </p>
+</section>

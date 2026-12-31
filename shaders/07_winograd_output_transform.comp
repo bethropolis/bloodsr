@@ -1,0 +1,74 @@
+#version 460
+#include "common.glsl"
+
+// Winograd F(2x2, 3x3) stage 3: output transform Y = A^T M A + FP32 bias + fused
+// activation / residual ADD_SRC1 / SPAN symmetric attention. Writes normal NHWC f16vec4.
+// Dispatch: ceil(TW * OUT_C4 / 64), TH, 1 (local_size_x=64)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint lx = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    uint TW = (pc.width + 1u) / 2u;
+    uint TH = (pc.height + 1u) / 2u;
+    if (ty >= TH || lx >= TW * OUT_C4) return;
+    uint tx = lx / OUT_C4;
+    uint c4 = lx % OUT_C4;
+    if (tx >= TW) return;
+
+    BufF16Vec4 ws = BufF16Vec4(pc.src0_ptr);
+    BufF16Vec4 dst = BufF16Vec4(pc.dst_ptr);
+    uint tile = ty * TW + tx;
+    uint base = tile * 16u * IN_C4 + c4;
+
+    vec4 m[16];
+    for (uint uv = 0u; uv < 16u; ++uv) {
+        m[uv] = vec4(ws.v[base + uv * IN_C4]);
+    }
+
+    // t[u][v] = sum_a A^T[u][a] M[a][v]
+    vec4 t0[4];
+    vec4 t1[4];
+    for (uint v = 0u; v < 4u; ++v) {
+        t0[v] = m[0u * 4u + v] + m[1u * 4u + v] + m[2u * 4u + v];
+        t1[v] = m[1u * 4u + v] - m[2u * 4u + v] - m[3u * 4u + v];
+    }
+    vec4 y00 = t0[0] + t0[1] + t0[2];
+    vec4 y01 = t0[1] - t0[2] - t0[3];
+    vec4 y10 = t1[0] + t1[1] + t1[2];
+    vec4 y11 = t1[1] - t1[2] - t1[3];
+
+    vec4 bias = vec4(0.0);
+    if (pc.bias_ptr != 0ul) {
+        BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+        bias = bias_buf.v[c4];
+    }
+    vec4 vals[4] = vec4[4](y00 + bias, y01 + bias, y10 + bias, y11 + bias);
+    uint ox0 = tx * 2u;
+    uint oy0 = ty * 2u;
+    uvec2 coords[4] = uvec2[4](
+        uvec2(ox0,      oy0),
+        uvec2(ox0 + 1u, oy0),
+        uvec2(ox0,      oy0 + 1u),
+        uvec2(ox0 + 1u, oy0 + 1u)
+    );
+    float alpha = uintBitsToFloat(ALPHA_BITS);
+
+    for (uint i = 0u; i < 4u; ++i) {
+        uint px = coords[i].x;
+        uint py = coords[i].y;
+        if (px >= pc.width || py >= pc.height) continue;
+        uint out_idx = (py * pc.width + px) * OUT_C4 + c4;
+        vec4 v = apply_activation(vals[i], c4);
+        if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
+            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+            vec4 skip = vec4(src1.v[out_idx]);
+            vec4 sim_att = (vec4(1.0) / (vec4(1.0) + exp(-v))) + vec4(alpha);
+            v = (v + skip) * sim_att;
+        } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
+            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+            v += vec4(src1.v[out_idx]);
+        }
+        dst.v[out_idx] = f16vec4(v);
+    }
+}

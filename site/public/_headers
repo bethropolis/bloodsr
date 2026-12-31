@@ -1,0 +1,19 @@
+# Lazy-loaded @bloodsr/web runtime plus two MIT demo models: CourSPAN 2x S2
+# (courspan_32ch_4b_2tap_s2.bsr) and the synthetic fixture (bloodsr-synthetic-2x.bsr).
+# No third-party model weights are distributed. Users can load their own local .bsr
+# files (never uploaded) or a CORS-enabled .bsr URL.
+# No COOP/COEP headers: the WASM core is single-threaded (no SharedArrayBuffer).
+
+/sdk/*
+  Cache-Control: public, max-age=31536000, immutable
+/models/*
+  Cache-Control: public, max-age=31536000, immutable
+  Content-Type: application/octet-stream
+/*.wasm
+  Content-Type: application/wasm
+/sdk/bloodsr_core.wasm
+  Content-Type: application/wasm
+/sdk/index.js
+  Content-Type: text/javascript; charset=utf-8
+/sdk/worker.js
+  Content-Type: text/javascript; charset=utf-8

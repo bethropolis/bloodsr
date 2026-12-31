@@ -1,0 +1,17 @@
+// Standalone CLI runner & Android ARM64 benchmark binary for BloodSR Lab.
+// INVARIANT: No network capability (verified by scripts/check_seal.sh).
+Package {
+    name: "bloodsr_cli"
+    entry: "bloodsr_cli.main"
+    caps: [.Stdio, .Env, .Fs]
+    ffi: Ffi {
+        symbols: ["Java_com_bloodsr_run_RunActivity_nativeRun"]
+    }
+    deps: [
+        Dep { name: "bsr_format" }
+        Dep { name: "bsr_cpu" }
+        Dep { name: "bsr_plan" }
+        Dep { name: "bsr_vulkan" }
+        Dep { name: "bsr_vk_ffi", allow_ffi: true }
+    ]
+}

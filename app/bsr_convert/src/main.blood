@@ -1,0 +1,495 @@
+namespace bsr_convert.main
+
+// Host-only native Blood converter CLI:
+//   .safetensors / PyTorch ZIP .pth -> .bsr v1 (no Python, no PyTorch, no ONNX).
+// Never linked into libbloodsr.so, bloodsr_cli or bloodsr_core.wasm.
+
+priv const CONVERTER_VERSION: str = "blood-bsr-convert-1"
+
+priv fn arg_at(i: u64) -> str needs { std.sys.Env } {
+    std.sys.Env.arg(i) ?? ""
+}
+
+pub fn usage() -> str {
+    "usage:\n  bsr_convert --inspect <model.safetensors|model.pth>\n  bsr_convert --input <model.safetensors|model.pth> --output <out.bsr> --mode <o8|direct|winograd> [--arch <auto|compact|span>] [--model-name <name>] [--license <spdx-or-text>] [--attribution <creator>] [--model-url <url>] [--in-mean <r,g,b>] [--in-scale <f32>] [--out-mean <r,g,b>] [--out-scale <f32>] [--no-canary]\n  bsr_convert --emit-test-model [<out.bsr>] [--output <out.bsr>]\n"
+}
+
+priv fn parse_mean(s: str) -> [f32; 3] fails { bsr_convert.common.ConvertError } {
+    let parts = std.text.split(s, ",")
+    if parts.len() != 3u64 {
+        fail bsr_convert.common.ConvertError { message: "expected r,g,b mean, got `${s}`" }
+    }
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let parsed: Option<f32> = try {
+            Option.Some(std.num.parse_f32(std.text.trim(parts[i]))?)
+        } catch {
+            _ => Option.None
+        }
+        match parsed {
+            .Some(x) => out[i] = x,
+            .None => fail bsr_convert.common.ConvertError { message: "invalid numeric mean component `${parts[i]}`" },
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_f32_arg(name: str, s: str) -> f32 fails { bsr_convert.common.ConvertError } {
+    let parsed: Option<f32> = try { Option.Some(std.num.parse_f32(std.text.trim(s))?) } catch { _ => Option.None }
+    match parsed {
+        .Some(v) => v,
+        .None => fail bsr_convert.common.ConvertError { message: "invalid numeric value for ${name}: `${s}`" },
+    }
+}
+
+priv fn load_tensors(blob: [u8], path: str) -> Vec<bsr_convert.common.Tensor> fails { bsr_convert.common.ConvertError } {
+    let is_pth_ext = path.ends_with(".pth") || path.ends_with(".pt") || path.ends_with(".ckpt")
+    let is_zip = blob.len() >= 2u64 && blob[0] == 80u8 && blob[1] == 75u8
+    if is_pth_ext {
+        if !is_zip {
+            fail bsr_convert.common.ConvertError {
+                message: "Unsupported legacy/module .pth — export state_dict to .safetensors first"
+            }
+        }
+        return bsr_convert.pth_zip.load_pth_tensors(blob)?
+    }
+    if is_zip {
+        return bsr_convert.pth_zip.load_pth_tensors(blob)?
+    }
+    bsr_convert.safetensors.parse_safetensors(blob)?
+}
+
+priv fn pad_end_spaces(s: str, width: u64) -> str {
+    let out = ""
+    out.push(s)
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let blob_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    let blob = match blob_opt {
+        .Some(b) => b,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${path}")
+            return 1u8
+        }
+    }
+    let tensors_opt: Option<Vec<bsr_convert.common.Tensor>> = try {
+        Option.Some(load_tensors(blob.view_of(), path)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let tensors = match tensors_opt {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+    let sha_hex = std.enc.hex_str(std.crypto.sha256(blob.view_of()))
+    std.sys.Stdio.write_out("Checkpoint: ${path} (${tensors.len()} tensors, sha256=${sha_hex})\n")?
+    let i: u64 = 0u64
+    while i < tensors.len() {
+        let name = tensors[i].name
+        let shape_text = bsr_convert.common.tensor_shape_text(tensors[i])
+        let dtype_text = bsr_convert.common.dtype_name(tensors[i].dtype)
+        std.sys.Stdio.write_out("  ${pad_end_spaces(name, 48u64)} shape=${pad_end_spaces(shape_text, 20u64)} dtype=${dtype_text}\n")?
+        i += 1u64
+    }
+    0u8
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let slash: Option<u64> = Option.None
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if is_path_sep(path.byte(i)) {
+            slash = Option.Some(i)
+            break
+        }
+    }
+    match slash {
+        .Some(idx) => {
+            if idx > 0u64 {
+                mkdir_p(path[0u64..idx])
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn mkdir_p(dir: str) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < dir.len() {
+        if is_path_sep(dir.byte(i)) && i > 0u64 {
+            let part = dir[0u64..i]
+            let _ = try { std.sys.Fs.create_dir(part)?; true } catch { _ => false }
+        }
+        i += 1u64
+    }
+    let _ = try { std.sys.Fs.create_dir(dir)?; true } catch { _ => false }
+}
+
+priv fn write_and_report(
+    out_path: str,
+    move blob: Vec<u8>,
+    has_canary: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // Validate the emitted blob before touching the output path.
+    let parsed_opt: Option<bsr_format.BsrModel> = try {
+        Option.Some(bsr_format.parse_model(blob.view_of())?)
+    } catch {
+        _ => Option.None
+    }
+    let parsed = match parsed_opt {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("error: emitted .bsr failed bsr_format.parse_model validation")
+            return 1u8
+        }
+    }
+    let canary_text = "none"
+    if has_canary {
+        let canary_opt: Option<bsr_plan.DriverCanary> = try {
+            Option.Some(bsr_plan.get_driver_canary_parsed(blob.view_of(), parsed)?)
+        } catch {
+            _ => Option.None
+        }
+        match canary_opt {
+            .Some(c) => {
+                let hex = std.enc.hex_str(c.expected_rgba8.view_of())
+                canary_text = if hex.len() >= 12u64 { "${hex[0u64..12u64]}..." } else { "none" }
+                let _ = hex
+            }
+            .None => {
+                std.sys.Stdio.eprintln("error: emitted .bsr failed driver_canary metadata validation")
+                return 1u8
+            }
+        }
+    }
+    ensure_parent_dir(out_path)
+    let h = parsed.header
+    let kib = std.text.fmt_f64_fixed(blob.len().to_f64() / 1024.0f64, 1u64)
+    let wrote: bool = try {
+        std.sys.Fs.write(out_path, blob)?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("error: cannot write ${out_path}")
+        return 1u8
+    }
+    std.sys.Stdio.write_out(
+        "Wrote ${out_path} (${kib} KiB) | ops=${h.num_ops}, tensors=${h.num_tensors}, phys_act_buffers=${h.num_phys_buffers}, f16_weights=${h.f16_weights_size} B, f32_params=${h.f32_params_size} B, canary=${canary_text}\n"
+    )?
+    0u8
+}
+
+priv fn emit_synthetic(out_path: str) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let meta: Option<Vec<u8>> = try {
+        let digest = std.crypto.sha256(std.bytes.of_str("bloodsr-synthetic-2x").view_of())
+        let sha_hex = std.enc.hex_str(digest)
+        let canary_blob = bsr_convert.graph.build_synthetic_model([])?
+        let expected = bsr_convert.writer.compute_canary_expected(canary_blob.view_of())?
+        let spec = bsr_convert.writer.ModelMetadataSpec {
+            model_name: "bloodsr-synthetic-2x",
+            arch: "compact",
+            mode: "direct",
+            license: "MIT",
+            creator_attribution: "BloodSR Lab (synthetic test fixture)",
+            source_url: "https://example.invalid/synthetic",
+            source_sha256: sha_hex,
+            converter_version: CONVERTER_VERSION,
+            has_canary: true,
+            canary_input_rgba8: bsr_convert.writer.canary_input_rgba8(),
+            canary_expected_rgba8: expected,
+            max_mae_lsb: 2.0f64,
+            max_abs_lsb: 16.0f64,
+        }
+        let meta_bytes = bsr_convert.writer.build_metadata_json(spec)
+        Option.Some(meta_bytes)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let meta_bytes = match meta {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    let blob_opt: Option<Vec<u8>> = try {
+        let b = bsr_convert.graph.build_synthetic_model(meta_bytes.view_of())?
+        Option.Some(b)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let blob = match blob_opt {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let rc = write_and_report(out_path, move blob, true)?
+    Option.Some(rc)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let inspect_path = ""
+    let inspect_flag = false
+    let input = ""
+    let output = ""
+    let mode_str = "direct"
+    let arch_arg = "auto"
+    let model_name = "unknown"
+    let license_str = "NOASSERTION"
+    let attribution = "Unknown creator"
+    let model_url = ""
+    let norm = bsr_convert.graph.default_norm()
+    let no_canary = false
+    let emit_test = false
+    let emit_test_path = ""
+    let help = false
+
+    let i: u64 = 0u64
+    while true {
+        let a = arg_at(i)
+        if a == "" { break }
+        if a == "--help" || a == "-h" {
+            help = true
+        } else if a == "--inspect" {
+            let next = arg_at(i + 1u64)
+            if next != "" && !next.starts_with("--") {
+                inspect_path = next
+                i += 1u64
+            } else {
+                inspect_flag = true
+            }
+        } else if a == "--input" || a == "--in" {
+            input = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--output" || a == "--out" {
+            output = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--mode" {
+            mode_str = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--arch" {
+            arch_arg = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--model-name" {
+            model_name = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--license" {
+            license_str = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--attribution" || a == "--creator" {
+            attribution = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--model-url" {
+            model_url = arg_at(i + 1u64)
+            i += 1u64
+        } else if a == "--in-mean" {
+            let v: Option<[f32; 3]> = try { Option.Some(parse_mean(arg_at(i + 1u64))?) } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2u8
+                }
+            }
+            match v { .Some(x) => { norm.has_in_mean = true; norm.in_mean = x }, .None => () }
+            i += 1u64
+        } else if a == "--in-scale" {
+            let v: Option<f32> = try { Option.Some(parse_f32_arg("--in-scale", arg_at(i + 1u64))?) } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2u8
+                }
+            }
+            match v { .Some(x) => { norm.has_in_scale = true; norm.in_scale = x }, .None => () }
+            i += 1u64
+        } else if a == "--out-mean" {
+            let v: Option<[f32; 3]> = try { Option.Some(parse_mean(arg_at(i + 1u64))?) } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2u8
+                }
+            }
+            match v { .Some(x) => { norm.has_out_mean = true; norm.out_mean = x }, .None => () }
+            i += 1u64
+        } else if a == "--out-scale" {
+            let v: Option<f32> = try { Option.Some(parse_f32_arg("--out-scale", arg_at(i + 1u64))?) } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2u8
+                }
+            }
+            match v { .Some(x) => { norm.has_out_scale = true; norm.out_scale = x }, .None => () }
+            i += 1u64
+        } else if a == "--no-canary" {
+            no_canary = true
+        } else if a == "--emit-test-model" {
+            emit_test = true
+            let next = arg_at(i + 1u64)
+            if next != "" && !next.starts_with("--") {
+                emit_test_path = next
+                i += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    if help {
+        std.sys.Stdio.write_out(usage())?
+        return 0u8
+    }
+
+    if emit_test {
+        let path = if emit_test_path != "" { emit_test_path } else { output }
+        if path == "" {
+            std.sys.Stdio.eprintln("error: --emit-test-model requires a path or --output")
+            return 2u8
+        }
+        match emit_synthetic(path)? {
+            .Some(rc) => return rc,
+            .None => return 1u8,
+        }
+    }
+
+    if inspect_path != "" || inspect_flag {
+        let path = if inspect_path != "" { inspect_path } else { input }
+        if path == "" {
+            std.sys.Stdio.eprintln("error: --inspect requires an input path")
+            return 2u8
+        }
+        return run_inspect(path)?
+    }
+
+    if input == "" || output == "" {
+        std.sys.Stdio.write_out(usage())?
+        return 2u8
+    }
+
+    let blob_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(input)?) } catch { _ => Option.None }
+    let blob = match blob_opt {
+        .Some(b) => b,
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot read ${input}")
+            return 1u8
+        }
+    }
+
+    let tensors_opt: Option<Vec<bsr_convert.common.Tensor>> = try {
+        Option.Some(load_tensors(blob.view_of(), input)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let tensors = match tensors_opt {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+
+    let mode_opt: Option<u8> = try { Option.Some(bsr_convert.graph.parse_mode(mode_str)?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let mode = match mode_opt {
+        .Some(mv) => mv,
+        .None => return 2u8,
+    }
+
+    let arch_opt: Option<str> = try {
+        if arch_arg == "auto" || arch_arg == "" {
+            Option.Some(bsr_convert.graph.detect_arch(tensors)?)
+        } else if arch_arg == "compact" || arch_arg == "span" {
+            Option.Some(arch_arg.clone())
+        } else {
+            fail bsr_convert.common.ConvertError {
+                message: "unsupported --arch `${arch_arg}` (expected auto, compact or span)"
+            }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let arch = match arch_opt {
+        .Some(a) => a,
+        .None => return 1u8,
+    }
+
+    let sha_hex = std.enc.hex_str(std.crypto.sha256(blob.view_of()))
+    let has_canary = !no_canary
+    let canary_in = bsr_convert.writer.canary_input_rgba8()
+    let canary_expected: Option<Vec<u8>> = try {
+        if has_canary {
+            let canary_mode: u8 = if mode == bsr_convert.graph.MODE_WINOGRAD {
+                bsr_convert.graph.MODE_DIRECT
+            } else {
+                mode
+            }
+            let canary_blob = bsr_convert.graph.convert_model(tensors, arch, canary_mode, [], norm)?
+            Option.Some(bsr_convert.writer.compute_canary_expected(canary_blob.view_of())?)
+        } else {
+            Option.Some(Vec.new<u8>())
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let expected = match canary_expected {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+
+    let spec = bsr_convert.writer.ModelMetadataSpec {
+        model_name: model_name,
+        arch: arch.clone(),
+        mode: bsr_convert.graph.mode_name(mode),
+        license: license_str,
+        creator_attribution: attribution,
+        source_url: model_url,
+        source_sha256: sha_hex,
+        converter_version: CONVERTER_VERSION,
+        has_canary: has_canary,
+        canary_input_rgba8: canary_in,
+        canary_expected_rgba8: expected,
+        max_mae_lsb: 2.0f64,
+        max_abs_lsb: 16.0f64,
+    }
+    let meta_bytes = bsr_convert.writer.build_metadata_json(spec)
+
+    let final_opt: Option<Vec<u8>> = try {
+        Option.Some(bsr_convert.graph.convert_model(tensors, arch, mode, meta_bytes.view_of(), norm)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            Option.None
+        }
+    }
+    let final_blob = match final_opt {
+        .Some(b) => b,
+        .None => return 1u8,
+    }
+
+    write_and_report(output, move final_blob, has_canary)?
+}

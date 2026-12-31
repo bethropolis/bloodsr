@@ -1,0 +1,700 @@
+namespace bsr_format
+
+// Constants, struct sizes and field byte offsets are generated from
+// tools/bsr_convert/bsr_v1.schema.json into src/bsr_schema.blood.
+
+pub enum ParseError {
+    TooSmall,
+    BadMagic,
+    UnsupportedVersion,
+    BadTableLayout,
+    ControlCrcMismatch,
+    WeightCrcMismatch,
+    MetadataCrcMismatch,
+    BadPageAlignment,
+    BadSlot,
+    BadTensor,
+    BadOp,
+    TooManyBuffers,
+    BadFeatures,
+    BadSubSlab,
+}
+
+@derive(Copy)
+pub struct BsrHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub arch_id: u16,
+    pub scale: u8,
+    pub in_channels: u8,
+    pub out_channels: u8,
+    pub recommended_halo_px: u8,
+    pub tile_align_px: u8,
+    pub num_slots: u16,
+    pub num_tensors: u16,
+    pub num_ops: u16,
+    pub num_phys_buffers: u16,
+    pub slot_table_offset: u32,
+    pub tensor_table_offset: u32,
+    pub op_table_offset: u32,
+    pub control_crc32c: u32,
+    pub weight_slab_offset: u64,
+    pub weight_slab_size: u64,
+    pub weight_crc32c: u32,
+    pub required_features: u32,
+    pub metadata_offset: u64,
+    pub metadata_size: u32,
+    pub metadata_crc32c: u32,
+    pub in_mean_r: f32,
+    pub in_mean_g: f32,
+    pub in_mean_b: f32,
+    pub in_scale: f32,
+    pub out_mean_r: f32,
+    pub out_mean_g: f32,
+    pub out_mean_b: f32,
+    pub out_scale: f32,
+    pub f16_weights_size: u32,
+    pub f32_params_size: u32,
+}
+
+@derive(Copy)
+pub struct SlotDesc {
+    pub slot_id: u16,
+    pub channels_padded: u16,
+    pub scale_num: u8,
+    pub dtype: u8,
+    pub flags: u8,
+    pub spatial_mult: u8,
+    pub alias_group: u16,
+    pub first_op: u16 = 0u16,
+    pub last_op: u16 = 0u16,
+}
+
+@derive(Copy)
+pub struct TensorDesc {
+    pub offset: u64,
+    pub byte_size: u32,
+    pub dtype: u8,
+    pub layout: u8,
+    pub rank: u8,
+    pub dim0: u16,
+    pub dim1: u16,
+    pub dim2: u16,
+    pub dim3: u16,
+    pub aux_scale: f32,
+}
+
+@derive(Copy)
+pub struct OpDesc {
+    pub opcode: u16,
+    pub act_kind: u8,
+    pub epilogue_flags: u8,
+    pub in_slot0: u16,
+    pub in_slot1: u16,
+    pub in_slot2: u16,
+    pub out_slot: u16,
+    pub weight_tid: u16,
+    pub bias_tid: u16,
+    pub aux_param_tid: u16,
+    pub scratch_slot: u16,
+    pub in_c: u16,
+    pub out_c: u16,
+    pub in_c_pad: u16,
+    pub out_c_pad: u16,
+    pub barrier_wait_mask: u32,
+    pub shader_variant_id: u16,
+    pub wg_hint_x: u8,
+    pub wg_hint_y: u8,
+    pub alpha: f32,
+    pub pad_mode: u8,
+    pub stride: u16,
+    pub dilation: u16,
+    pub groups: u16,
+    pub input_fmt: u8,
+    pub residual_scale: f32,
+}
+
+pub struct BsrModel {
+    pub header: BsrHeader,
+    pub slots: Vec<SlotDesc>,
+    pub tensors: Vec<TensorDesc>,
+    pub ops: Vec<OpDesc>,
+}
+
+@derive(Copy)
+pub struct TileRect {
+    // Region read from input image (includes halo, clamped to image bounds)
+    pub in_x: u32,
+    pub in_y: u32,
+    pub in_w: u32,
+    pub in_h: u32,
+    // Valid non-overlapping sub-region inside tile (in input pixel coords)
+    pub valid_x_off: u32,
+    pub valid_y_off: u32,
+    pub valid_w: u32,
+    pub valid_h: u32,
+    // Destination origin in input pixel coords (multiply by scale for output)
+    pub dst_x: u32,
+    pub dst_y: u32,
+}
+
+@derive(Copy)
+pub struct ArenaBuffer {
+    pub alias_group: u16,
+    pub offset: u64,
+    pub byte_size: u64,
+}
+
+pub struct ArenaPlan {
+    pub buffers: Vec<ArenaBuffer>,
+    pub total_bytes: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian readers
+// ---------------------------------------------------------------------------
+
+priv fn u16_at(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn u32_at(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() |
+        (b[off + 1u64].to_u32() << 8u32) |
+        (b[off + 2u64].to_u32() << 16u32) |
+        (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn u64_at(b: [u8], off: u64) -> u64 {
+    u32_at(b, off).to_u64() | (u32_at(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn f32_at(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(u32_at(b, off))
+}
+
+// ---------------------------------------------------------------------------
+// Castagnoli CRC32C (reversed polynomial 0x82F63B78)
+// ---------------------------------------------------------------------------
+
+// 256-entry lookup table for the Castagnoli polynomial (reflected 0x82F63B78).
+const CRC32C_TABLE: [u32; 256] = [
+    0x00000000, 0xF26B8303, 0xE13B70F7, 0x1350F3F4, 0xC79A971F, 0x35F1141C, 0x26A1E7E8, 0xD4CA64EB,
+    0x8AD958CF, 0x78B2DBCC, 0x6BE22838, 0x9989AB3B, 0x4D43CFD0, 0xBF284CD3, 0xAC78BF27, 0x5E133C24,
+    0x105EC76F, 0xE235446C, 0xF165B798, 0x030E349B, 0xD7C45070, 0x25AFD373, 0x36FF2087, 0xC494A384,
+    0x9A879FA0, 0x68EC1CA3, 0x7BBCEF57, 0x89D76C54, 0x5D1D08BF, 0xAF768BBC, 0xBC267848, 0x4E4DFB4B,
+    0x20BD8EDE, 0xD2D60DDD, 0xC186FE29, 0x33ED7D2A, 0xE72719C1, 0x154C9AC2, 0x061C6936, 0xF477EA35,
+    0xAA64D611, 0x580F5512, 0x4B5FA6E6, 0xB93425E5, 0x6DFE410E, 0x9F95C20D, 0x8CC531F9, 0x7EAEB2FA,
+    0x30E349B1, 0xC288CAB2, 0xD1D83946, 0x23B3BA45, 0xF779DEAE, 0x05125DAD, 0x1642AE59, 0xE4292D5A,
+    0xBA3A117E, 0x4851927D, 0x5B016189, 0xA96AE28A, 0x7DA08661, 0x8FCB0562, 0x9C9BF696, 0x6EF07595,
+    0x417B1DBC, 0xB3109EBF, 0xA0406D4B, 0x522BEE48, 0x86E18AA3, 0x748A09A0, 0x67DAFA54, 0x95B17957,
+    0xCBA24573, 0x39C9C670, 0x2A993584, 0xD8F2B687, 0x0C38D26C, 0xFE53516F, 0xED03A29B, 0x1F682198,
+    0x5125DAD3, 0xA34E59D0, 0xB01EAA24, 0x42752927, 0x96BF4DCC, 0x64D4CECF, 0x77843D3B, 0x85EFBE38,
+    0xDBFC821C, 0x2997011F, 0x3AC7F2EB, 0xC8AC71E8, 0x1C661503, 0xEE0D9600, 0xFD5D65F4, 0x0F36E6F7,
+    0x61C69362, 0x93AD1061, 0x80FDE395, 0x72966096, 0xA65C047D, 0x5437877E, 0x4767748A, 0xB50CF789,
+    0xEB1FCBAD, 0x197448AE, 0x0A24BB5A, 0xF84F3859, 0x2C855CB2, 0xDEEEDFB1, 0xCDBE2C45, 0x3FD5AF46,
+    0x7198540D, 0x83F3D70E, 0x90A324FA, 0x62C8A7F9, 0xB602C312, 0x44694011, 0x5739B3E5, 0xA55230E6,
+    0xFB410CC2, 0x092A8FC1, 0x1A7A7C35, 0xE811FF36, 0x3CDB9BDD, 0xCEB018DE, 0xDDE0EB2A, 0x2F8B6829,
+    0x82F63B78, 0x709DB87B, 0x63CD4B8F, 0x91A6C88C, 0x456CAC67, 0xB7072F64, 0xA457DC90, 0x563C5F93,
+    0x082F63B7, 0xFA44E0B4, 0xE9141340, 0x1B7F9043, 0xCFB5F4A8, 0x3DDE77AB, 0x2E8E845F, 0xDCE5075C,
+    0x92A8FC17, 0x60C37F14, 0x73938CE0, 0x81F80FE3, 0x55326B08, 0xA759E80B, 0xB4091BFF, 0x466298FC,
+    0x1871A4D8, 0xEA1A27DB, 0xF94AD42F, 0x0B21572C, 0xDFEB33C7, 0x2D80B0C4, 0x3ED04330, 0xCCBBC033,
+    0xA24BB5A6, 0x502036A5, 0x4370C551, 0xB11B4652, 0x65D122B9, 0x97BAA1BA, 0x84EA524E, 0x7681D14D,
+    0x2892ED69, 0xDAF96E6A, 0xC9A99D9E, 0x3BC21E9D, 0xEF087A76, 0x1D63F975, 0x0E330A81, 0xFC588982,
+    0xB21572C9, 0x407EF1CA, 0x532E023E, 0xA145813D, 0x758FE5D6, 0x87E466D5, 0x94B49521, 0x66DF1622,
+    0x38CC2A06, 0xCAA7A905, 0xD9F75AF1, 0x2B9CD9F2, 0xFF56BD19, 0x0D3D3E1A, 0x1E6DCDEE, 0xEC064EED,
+    0xC38D26C4, 0x31E6A5C7, 0x22B65633, 0xD0DDD530, 0x0417B1DB, 0xF67C32D8, 0xE52CC12C, 0x1747422F,
+    0x49547E0B, 0xBB3FFD08, 0xA86F0EFC, 0x5A048DFF, 0x8ECEE914, 0x7CA56A17, 0x6FF599E3, 0x9D9E1AE0,
+    0xD3D3E1AB, 0x21B862A8, 0x32E8915C, 0xC083125F, 0x144976B4, 0xE622F5B7, 0xF5720643, 0x07198540,
+    0x590AB964, 0xAB613A67, 0xB831C993, 0x4A5A4A90, 0x9E902E7B, 0x6CFBAD78, 0x7FAB5E8C, 0x8DC0DD8F,
+    0xE330A81A, 0x115B2B19, 0x020BD8ED, 0xF0605BEE, 0x24AA3F05, 0xD6C1BC06, 0xC5914FF2, 0x37FACCF1,
+    0x69E9F0D5, 0x9B8273D6, 0x88D28022, 0x7AB90321, 0xAE7367CA, 0x5C18E4C9, 0x4F48173D, 0xBD23943E,
+    0xF36E6F75, 0x0105EC76, 0x12551F82, 0xE03E9C81, 0x34F4F86A, 0xC69F7B69, 0xD5CF889D, 0x27A40B9E,
+    0x79B737BA, 0x8BDCB4B9, 0x988C474D, 0x6AE7C44E, 0xBE2DA0A5, 0x4C4623A6, 0x5F16D052, 0xAD7D5351,
+]
+
+pub fn crc32c_update(crc: u32, data: [u8]) -> u32 {
+    let c = crc
+    let i: u64 = 0
+    while i < data.len() {
+        let idx = ((c ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        c = (c >> 8u32) ^ CRC32C_TABLE[idx]
+        i += 1u64
+    }
+    c
+}
+
+pub fn crc32c(data: [u8]) -> u32 {
+    crc32c_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
+
+priv fn crc32c_zone0(blob: [u8], weight_off: u64) -> u32 {
+    let c = crc32c_update(0xFFFFFFFFu32, blob[0u64..0x24u64])
+    // Bytes 0x24..0x28 are the control_crc32c field: treated as zero while hashing.
+    let zero: [u8; 4] = [0u8; 4]
+    c = crc32c_update(c, zero)
+    if weight_off > 0x28u64 {
+        c = crc32c_update(c, blob[0x28u64..weight_off])
+    }
+    c ^ 0xFFFFFFFFu32
+}
+
+pub fn align_up(value: u64, alignment: u64) -> u64 {
+    if alignment == 0u64 { return value }
+    (value + alignment - 1u64) & ~(alignment - 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// Zone 0 parser + validators
+// ---------------------------------------------------------------------------
+
+pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
+    if blob.len() < HEADER_SIZE { fail .TooSmall }
+    if blob[HEADER_OFF_MAGIC] != BSR_MAGIC_0 ||
+       blob[HEADER_OFF_MAGIC + 1u64] != BSR_MAGIC_1 ||
+       blob[HEADER_OFF_MAGIC + 2u64] != BSR_MAGIC_2 ||
+       blob[HEADER_OFF_MAGIC + 3u64] != BSR_MAGIC_3 {
+        fail .BadMagic
+    }
+    let version = u16_at(blob, HEADER_OFF_VERSION)
+    if version != BSR_VERSION { fail .UnsupportedVersion }
+
+    let num_slots = u16_at(blob, HEADER_OFF_NUM_SLOTS)
+    let num_tensors = u16_at(blob, HEADER_OFF_NUM_TENSORS)
+    let num_ops = u16_at(blob, HEADER_OFF_NUM_OPS)
+    let num_phys = u16_at(blob, HEADER_OFF_NUM_PHYS_BUFFERS)
+    let slot_off = u32_at(blob, HEADER_OFF_SLOT_TABLE_OFFSET).to_u64()
+    let tensor_off = u32_at(blob, HEADER_OFF_TENSOR_TABLE_OFFSET).to_u64()
+    let op_off = u32_at(blob, HEADER_OFF_OP_TABLE_OFFSET).to_u64()
+    let ctrl_crc = u32_at(blob, HEADER_OFF_CONTROL_CRC32C)
+    let weight_off = u64_at(blob, HEADER_OFF_WEIGHT_SLAB_OFFSET)
+    let weight_size = u64_at(blob, HEADER_OFF_WEIGHT_SLAB_SIZE)
+    let weight_crc = u32_at(blob, HEADER_OFF_WEIGHT_CRC32C)
+    let required_features = u32_at(blob, HEADER_OFF_REQUIRED_FEATURES)
+    let meta_off = u64_at(blob, HEADER_OFF_METADATA_OFFSET)
+    let meta_size = u32_at(blob, HEADER_OFF_METADATA_SIZE).to_u64()
+    let meta_crc = u32_at(blob, HEADER_OFF_METADATA_CRC32C)
+    let f16_weights_size = u32_at(blob, HEADER_OFF_F16_WEIGHTS_SIZE)
+    let f32_params_size = u32_at(blob, HEADER_OFF_F32_PARAMS_SIZE)
+
+    if num_phys.to_u64() > MAX_PHYS_BUFFERS { fail .TooManyBuffers }
+    if (required_features & (0xFFFFFFFFu32 ^ FEATURE_ALL)) != 0u32 { fail .BadFeatures }
+    if weight_off % PAGE_ALIGN != 0u64 || weight_size % PAGE_ALIGN != 0u64 ||
+       meta_off % PAGE_ALIGN != 0u64 || weight_size == 0u64 {
+        fail .BadPageAlignment
+    }
+    let f16_size = f16_weights_size.to_u64()
+    let f32_size = f32_params_size.to_u64()
+    if f16_size % TENSOR_ALIGN != 0u64 || f16_size > weight_size ||
+       f32_size > weight_size - f16_size {
+        fail .BadSubSlab
+    }
+    // All untrusted offsets are checked with subtraction so no addition can wrap.
+    if weight_off > blob.len() || weight_size > blob.len() - weight_off { fail .TooSmall }
+    let weight_end = weight_off + weight_size
+    if meta_off < weight_end || meta_off > blob.len() || meta_off < weight_off {
+        fail .BadTableLayout
+    }
+    if meta_off > blob.len() || meta_size > blob.len() - meta_off { fail .TooSmall }
+    if meta_size > MAX_METADATA_BYTES { fail .TooSmall }
+
+    // Table bounds: slot/tensor/op records must lie inside Zone 0 before Zone 1.
+    let slot_off = slot_off
+    let slot_bytes = num_slots.to_u64() * SLOT_DESC_SIZE
+    let tensor_bytes = num_tensors.to_u64() * TENSOR_DESC_SIZE
+    let op_bytes = num_ops.to_u64() * OP_DESC_SIZE
+    if slot_off < HEADER_SIZE || slot_off > weight_off { fail .BadTableLayout }
+    if slot_bytes > weight_off - slot_off { fail .BadTableLayout }
+    let slots_end = slot_off + slot_bytes
+    if tensor_off < slots_end || tensor_off > weight_off { fail .BadTableLayout }
+    if tensor_bytes > weight_off - tensor_off { fail .BadTableLayout }
+    let tensors_end = tensor_off + tensor_bytes
+    if op_off < tensors_end || op_off > weight_off { fail .BadTableLayout }
+    if op_bytes > weight_off - op_off { fail .BadTableLayout }
+    let ops_end = op_off + op_bytes
+    if ops_end > weight_off || ops_end > blob.len() || weight_off > blob.len() {
+        fail .BadTableLayout
+    }
+    if crc32c_zone0(blob, weight_off) != ctrl_crc { fail .ControlCrcMismatch }
+
+    let header = BsrHeader {
+        version: version,
+        flags: u16_at(blob, HEADER_OFF_FLAGS),
+        arch_id: u16_at(blob, HEADER_OFF_ARCH_ID),
+        scale: blob[HEADER_OFF_SCALE],
+        in_channels: blob[HEADER_OFF_IN_CHANNELS],
+        out_channels: blob[HEADER_OFF_OUT_CHANNELS],
+        recommended_halo_px: blob[HEADER_OFF_RECOMMENDED_HALO_PX],
+        tile_align_px: blob[HEADER_OFF_TILE_ALIGN_PX],
+        num_slots: num_slots,
+        num_tensors: num_tensors,
+        num_ops: num_ops,
+        num_phys_buffers: num_phys,
+        slot_table_offset: slot_off.to_u32(),
+        tensor_table_offset: tensor_off.to_u32(),
+        op_table_offset: op_off.to_u32(),
+        control_crc32c: ctrl_crc,
+        weight_slab_offset: weight_off,
+        weight_slab_size: weight_size,
+        weight_crc32c: weight_crc,
+        required_features: required_features,
+        metadata_offset: meta_off,
+        metadata_size: meta_size.to_u32(),
+        metadata_crc32c: meta_crc,
+        in_mean_r: f32_at(blob, HEADER_OFF_IN_MEAN),
+        in_mean_g: f32_at(blob, HEADER_OFF_IN_MEAN + 4u64),
+        in_mean_b: f32_at(blob, HEADER_OFF_IN_MEAN + 8u64),
+        in_scale: f32_at(blob, HEADER_OFF_IN_SCALE),
+        out_mean_r: f32_at(blob, HEADER_OFF_OUT_MEAN),
+        out_mean_g: f32_at(blob, HEADER_OFF_OUT_MEAN + 4u64),
+        out_mean_b: f32_at(blob, HEADER_OFF_OUT_MEAN + 8u64),
+        out_scale: f32_at(blob, HEADER_OFF_OUT_SCALE),
+        f16_weights_size: f16_weights_size,
+        f32_params_size: f32_params_size,
+    }
+
+    let slots: Vec<SlotDesc> = Vec.with_capacity<SlotDesc>(num_slots.to_u64())
+    for i in 0..num_slots.to_u64() {
+        let o = slot_off + i * SLOT_DESC_SIZE
+        let s = SlotDesc {
+            slot_id: u16_at(blob, o + SLOT_OFF_SLOT_ID),
+            channels_padded: u16_at(blob, o + SLOT_OFF_CHANNELS_PADDED),
+            scale_num: blob[o + SLOT_OFF_SCALE_NUM],
+            dtype: blob[o + SLOT_OFF_DTYPE],
+            flags: blob[o + SLOT_OFF_FLAGS],
+            spatial_mult: blob[o + SLOT_OFF_SPATIAL_MULT],
+            alias_group: u16_at(blob, o + SLOT_OFF_ALIAS_GROUP),
+            first_op: u16_at(blob, o + SLOT_OFF_FIRST_OP),
+            last_op: u16_at(blob, o + SLOT_OFF_LAST_OP),
+        }
+        if s.slot_id != i.to_u16() { fail .BadSlot }
+        if s.dtype > DTYPE_RGBA8_UNORM || s.scale_num == 0u8 || s.scale_num > 2u8 {
+            fail .BadSlot
+        }
+        if s.channels_padded == 0u16 || (s.channels_padded.to_u64() % 4u64) != 0u64 {
+            fail .BadSlot
+        }
+        if s.dtype == DTYPE_RGBA8_UNORM && s.channels_padded != 4u16 { fail .BadSlot }
+        if (s.flags & 0xF0u8) != 0u8 { fail .BadSlot }
+        if s.spatial_mult != 0u8 && s.spatial_mult != 1u8 && s.spatial_mult != 4u8 {
+            fail .BadSlot
+        }
+        if s.alias_group.to_u64() >= num_phys.to_u64() { fail .BadSlot }
+        slots.push(s)
+    }
+
+    let tensors: Vec<TensorDesc> = Vec.with_capacity<TensorDesc>(num_tensors.to_u64())
+    for i in 0..num_tensors.to_u64() {
+        let o = tensor_off + i * TENSOR_DESC_SIZE
+        let t = TensorDesc {
+            offset: u64_at(blob, o + TENSOR_OFF_OFFSET),
+            byte_size: u32_at(blob, o + TENSOR_OFF_BYTE_SIZE),
+            dtype: blob[o + TENSOR_OFF_DTYPE],
+            layout: blob[o + TENSOR_OFF_LAYOUT],
+            rank: blob[o + TENSOR_OFF_RANK],
+            dim0: u16_at(blob, o + TENSOR_OFF_DIMS),
+            dim1: u16_at(blob, o + TENSOR_OFF_DIMS + 2u64),
+            dim2: u16_at(blob, o + TENSOR_OFF_DIMS + 4u64),
+            dim3: u16_at(blob, o + TENSOR_OFF_DIMS + 6u64),
+            aux_scale: f32_at(blob, o + TENSOR_OFF_AUX_SCALE),
+        }
+        if t.offset % TENSOR_ALIGN != 0u64 { fail .BadTensor }
+        if t.offset > weight_size || t.byte_size.to_u64() > weight_size - t.offset {
+            fail .BadTensor
+        }
+        if t.layout > LAYOUT_TAIL_PIXSHUFFLE2X_RGBA { fail .BadTensor }
+        if t.dtype == DTYPE_F16 {
+            if t.offset > f16_size || t.byte_size.to_u64() > f16_size - t.offset {
+                fail .BadTensor
+            }
+        } else if t.dtype == DTYPE_F32 {
+            if t.offset < f16_size { fail .BadTensor }
+            let rel = t.offset - f16_size
+            if rel > f32_size || t.byte_size.to_u64() > f32_size - rel {
+                fail .BadTensor
+            }
+        } else {
+            fail .BadTensor
+        }
+        if t.layout == LAYOUT_VEC4_FP32 && t.dtype != DTYPE_F32 { fail .BadTensor }
+        if t.layout != LAYOUT_VEC4_FP32 && t.dtype != DTYPE_F16 { fail .BadTensor }
+        tensors.push(t)
+    }
+
+    let ops: Vec<OpDesc> = Vec.with_capacity<OpDesc>(num_ops.to_u64())
+    for i in 0..num_ops.to_u64() {
+        let o = op_off + i * OP_DESC_SIZE
+        let op = OpDesc {
+            opcode: u16_at(blob, o + OP_OFF_OPCODE),
+            act_kind: blob[o + OP_OFF_ACT_KIND],
+            epilogue_flags: blob[o + OP_OFF_EPILOGUE_FLAGS],
+            in_slot0: u16_at(blob, o + OP_OFF_IN_SLOT0),
+            in_slot1: u16_at(blob, o + OP_OFF_IN_SLOT1),
+            in_slot2: u16_at(blob, o + OP_OFF_IN_SLOT2),
+            out_slot: u16_at(blob, o + OP_OFF_OUT_SLOT),
+            weight_tid: u16_at(blob, o + OP_OFF_WEIGHT_TID),
+            bias_tid: u16_at(blob, o + OP_OFF_BIAS_TID),
+            aux_param_tid: u16_at(blob, o + OP_OFF_AUX_PARAM_TID),
+            scratch_slot: u16_at(blob, o + OP_OFF_SCRATCH_SLOT),
+            in_c: u16_at(blob, o + OP_OFF_IN_C),
+            out_c: u16_at(blob, o + OP_OFF_OUT_C),
+            in_c_pad: u16_at(blob, o + OP_OFF_IN_C_PAD),
+            out_c_pad: u16_at(blob, o + OP_OFF_OUT_C_PAD),
+            barrier_wait_mask: u32_at(blob, o + OP_OFF_BARRIER_WAIT_MASK),
+            shader_variant_id: u16_at(blob, o + OP_OFF_SHADER_VARIANT_ID),
+            wg_hint_x: blob[o + OP_OFF_WG_HINT_X],
+            wg_hint_y: blob[o + OP_OFF_WG_HINT_Y],
+            alpha: f32_at(blob, o + OP_OFF_ALPHA),
+            pad_mode: blob[o + OP_OFF_PAD_MODE],
+            stride: u16_at(blob, o + OP_OFF_STRIDE),
+            dilation: u16_at(blob, o + OP_OFF_DILATION),
+            groups: u16_at(blob, o + OP_OFF_GROUPS),
+            input_fmt: blob[o + OP_OFF_INPUT_FMT],
+            residual_scale: f32_at(blob, o + OP_OFF_RESIDUAL_SCALE),
+        }
+        let valid_slots = num_slots.to_u64()
+        if op.opcode < OP_CONV3X3_DIRECT || op.opcode > OP_INPUT_PREPROCESS { fail .BadOp }
+        if op.act_kind > ACT_CLAMP_01 || op.epilogue_flags > (EPI_ADD_SRC1 | EPI_ACCUM_INTO_DST | EPI_SPAN_SYM_ATTN | EPI_ADD_NEAREST2X_INPUT) {
+            fail .BadOp
+        }
+        if (op.in_c_pad.to_u64() % 4u64) != 0u64 || (op.out_c_pad.to_u64() % 4u64) != 0u64 || op.out_c_pad == 0u16 {
+            fail .BadOp
+        }
+        if op.in_slot0.to_u64() >= valid_slots || op.out_slot.to_u64() >= valid_slots { fail .BadOp }
+        if op.in_slot1 != NONE_ID && op.in_slot1.to_u64() >= valid_slots { fail .BadOp }
+        if op.in_slot2 != NONE_ID && op.in_slot2.to_u64() >= valid_slots { fail .BadOp }
+        if op.scratch_slot != NONE_ID && op.scratch_slot.to_u64() >= valid_slots { fail .BadOp }
+        if op.weight_tid != NONE_ID && op.weight_tid >= num_tensors { fail .BadOp }
+        if op.bias_tid != NONE_ID && op.bias_tid >= num_tensors { fail .BadOp }
+        if op.aux_param_tid != NONE_ID && op.aux_param_tid >= num_tensors { fail .BadOp }
+        if op.pad_mode > PAD_MODE_REPLICATE { fail .BadOp }
+        if op.stride == 0u16 || op.dilation == 0u16 || op.groups == 0u16 { fail .BadOp }
+        if op.input_fmt > INPUT_FMT_RGBA8_UNORM { fail .BadOp }
+        if op.residual_scale != op.residual_scale { fail .BadOp }
+        ops.push(op)
+    }
+
+    // Semantic op-to-tensor / op-to-slot validation: an untrusted blob must never
+    // describe out-of-bounds weight/bias/aux reads or null (BDA 0) epilogue slots.
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        let op = ops[oi]
+        let ic = op.in_c_pad.to_u64()
+        let oc = op.out_c_pad.to_u64()
+        if op.opcode == OP_CONV3X3_DIRECT ||
+           op.opcode == OP_CONV3X3_WINOGRAD_F2X2 ||
+           op.opcode == OP_CONV1X1 ||
+           op.opcode == OP_CONV3X3_PIXSHUFFLE2X_OUT {
+            if op.weight_tid == NONE_ID { fail .BadOp }
+            let wt = tensors[op.weight_tid.to_u64()]
+            if wt.dtype != DTYPE_F16 { fail .BadOp }
+            if op.opcode == OP_CONV3X3_DIRECT {
+                if wt.layout != LAYOUT_CONV3X3_O4_HW_I4_4I4O &&
+                   wt.layout != LAYOUT_CONV3X3_O8_HW_I4_4I8O {
+                    fail .BadOp
+                }
+                if wt.layout == LAYOUT_CONV3X3_O8_HW_I4_4I8O && (oc % 8u64) != 0u64 {
+                    fail .BadOp
+                }
+                if wt.byte_size.to_u64() < oc * 9u64 * ic * 2u64 { fail .BadOp }
+            } else if op.opcode == OP_CONV3X3_WINOGRAD_F2X2 {
+                if wt.layout != LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O { fail .BadOp }
+                if op.in_c_pad != op.out_c_pad || ic == 0u64 || ic > 64u64 { fail .BadOp }
+                if wt.byte_size.to_u64() < 16u64 * oc * ic * 2u64 { fail .BadOp }
+                if op.scratch_slot == NONE_ID { fail .BadOp }
+                if (slots[op.scratch_slot.to_u64()].flags & SLOT_WINOGRAD_WS) == 0u8 { fail .BadOp }
+            } else if op.opcode == OP_CONV1X1 {
+                if wt.layout != LAYOUT_CONV1X1_O4_I4_4I4O { fail .BadOp }
+                if wt.byte_size.to_u64() < oc * ic * 2u64 { fail .BadOp }
+            } else {
+                if wt.layout != LAYOUT_TAIL_PIXSHUFFLE2X_RGBA { fail .BadOp }
+                if wt.byte_size.to_u64() < 4u64 * 9u64 * ic * 4u64 * 2u64 { fail .BadOp }
+            }
+        }
+        if op.bias_tid != NONE_ID {
+            let bt = tensors[op.bias_tid.to_u64()]
+            if bt.dtype != DTYPE_F32 || bt.layout != LAYOUT_VEC4_FP32 { fail .BadOp }
+            if op.opcode == OP_INPUT_PREPROCESS {
+                if bt.byte_size < 20u32 { fail .BadOp }
+            } else if op.opcode == OP_CONV3X3_PIXSHUFFLE2X_OUT {
+                if bt.byte_size < 64u32 { fail .BadOp }
+            } else {
+                if bt.byte_size.to_u64() < oc * 4u64 { fail .BadOp }
+            }
+        }
+        if op.act_kind == ACT_PRELU {
+            if op.aux_param_tid == NONE_ID { fail .BadOp }
+            let at = tensors[op.aux_param_tid.to_u64()]
+            if at.dtype != DTYPE_F32 || at.layout != LAYOUT_VEC4_FP32 ||
+               at.byte_size.to_u64() < oc * 4u64 {
+                fail .BadOp
+            }
+        }
+        if op.opcode == OP_CONV3X3_PIXSHUFFLE2X_OUT && op.aux_param_tid != NONE_ID {
+            let at = tensors[op.aux_param_tid.to_u64()]
+            if at.dtype != DTYPE_F32 || at.layout != LAYOUT_VEC4_FP32 ||
+               at.byte_size < 20u32 {
+                fail .BadOp
+            }
+        }
+        if (op.epilogue_flags & (EPI_ADD_SRC1 | EPI_SPAN_SYM_ATTN)) != 0u8 {
+            if op.in_slot1 == NONE_ID { fail .BadOp }
+            if slots[op.in_slot1.to_u64()].channels_padded != slots[op.out_slot.to_u64()].channels_padded {
+                fail .BadOp
+            }
+        }
+        if (op.epilogue_flags & EPI_ADD_NEAREST2X_INPUT) != 0u8 {
+            if op.opcode != OP_CONV3X3_PIXSHUFFLE2X_OUT { fail .BadOp }
+        }
+        oi += 1u64
+    }
+
+    let _ = meta_off
+    let _ = meta_size
+    let _ = meta_crc
+    let _ = weight_crc
+    BsrModel { header: header, slots: slots, tensors: tensors, ops: ops }
+}
+
+/// Parses Zone 0 and verifies all three Zone CRC32C checksums (full `.bsr` blob).
+pub fn parse_model(blob: [u8]) -> BsrModel fails { ParseError } {
+    let m = parse_zone0(blob)?
+    let h = m.header
+    if h.weight_slab_offset > blob.len() || h.weight_slab_size > blob.len() - h.weight_slab_offset {
+        fail .TooSmall
+    }
+    let weight_end = h.weight_slab_offset + h.weight_slab_size
+    if h.metadata_offset < weight_end || h.metadata_offset > blob.len() ||
+       h.metadata_size.to_u64() > blob.len() - h.metadata_offset {
+        fail .TooSmall
+    }
+    let meta_end = h.metadata_offset + h.metadata_size.to_u64()
+    if crc32c(blob[h.weight_slab_offset..weight_end]) != h.weight_crc32c {
+        fail .WeightCrcMismatch
+    }
+    if crc32c(blob[h.metadata_offset..meta_end]) != h.metadata_crc32c {
+        fail .MetadataCrcMismatch
+    }
+    m
+}
+
+/// Validated UTF-8 Zone 2 JSON slice for an already parsed model (bounds re-checked).
+pub fn metadata_bytes(blob: [u8], model: BsrModel) -> Option<[u8]> {
+    let h = model.header
+    if h.metadata_offset > blob.len() || h.metadata_size.to_u64() > blob.len() - h.metadata_offset {
+        return Option.None
+    }
+    Option.Some(blob[h.metadata_offset..h.metadata_offset + h.metadata_size.to_u64()])
+}
+
+// ---------------------------------------------------------------------------
+// Activation VRAM arena planner
+// ---------------------------------------------------------------------------
+
+pub fn slot_byte_size(s: SlotDesc, width: u64, height: u64) -> u64 {
+    let dtype_bytes: u64 = if s.dtype == DTYPE_F16 {
+        2u64
+    } else if s.dtype == DTYPE_F32 {
+        4u64
+    } else {
+        1u64
+    }
+    // Winograd F(2x2,3x3) workspace stores ceil(W/2)*ceil(H/2) tiles x 16 bins x C channels.
+    if (s.flags & SLOT_WINOGRAD_WS) != 0u8 {
+        let tw = (width + 1u64) / 2u64
+        let th = (height + 1u64) / 2u64
+        return dtype_bytes * s.channels_padded.to_u64() * tw * th * 16u64
+    }
+    let sp: u64 = if s.spatial_mult == 0u8 { 1u64 } else { s.spatial_mult.to_u64() }
+    let sw = width * s.scale_num.to_u64()
+    let sh = height * s.scale_num.to_u64()
+    dtype_bytes * s.channels_padded.to_u64() * sw * sh * sp
+}
+
+pub fn plan_activation_arena(
+    slots: [SlotDesc],
+    width: u64,
+    height: u64,
+    num_phys_buffers: u64,
+) -> ArenaPlan {
+    let sizes: Vec<u64> = Vec.filled<u64>(num_phys_buffers, 0u64)
+    for s in slots {
+        let sz = slot_byte_size(s, width, height)
+        let g = s.alias_group.to_u64()
+        if g < num_phys_buffers && sz > sizes[g] {
+            sizes[g] = sz
+        }
+    }
+    let buffers: Vec<ArenaBuffer> = Vec.with_capacity<ArenaBuffer>(num_phys_buffers)
+    let offset: u64 = 0u64
+    let g: u64 = 0u64
+    while g < num_phys_buffers {
+        let aligned = align_up(offset, ACT_BUFFER_ALIGN)
+        let sz = sizes[g]
+        let padded = align_up(sz, ACT_BUFFER_ALIGN)
+        buffers.push(ArenaBuffer {
+            alias_group: g.to_u16(),
+            offset: aligned,
+            byte_size: sz,
+        })
+        offset = aligned + padded
+        g += 1u64
+    }
+    ArenaPlan { buffers: buffers, total_bytes: offset }
+}
+
+// ---------------------------------------------------------------------------
+// Overlap-tile planner
+// ---------------------------------------------------------------------------
+
+pub fn plan_tiles(
+    img_w: u32,
+    img_h: u32,
+    max_tile_px: u32,
+    halo_px: u32,
+    align_px: u32,
+) -> Vec<TileRect> {
+    let tiles: Vec<TileRect> = Vec.new<TileRect>()
+    if img_w == 0u32 || img_h == 0u32 || max_tile_px == 0u32 {
+        return tiles
+    }
+    // Core tile size, aligned down to the shader's spatial alignment when possible.
+    let core = max_tile_px
+    if align_px > 1u32 {
+        let aligned = (core / align_px) * align_px
+        if aligned > 0u32 { core = aligned }
+    }
+    let y: u32 = 0u32
+    while y < img_h {
+        let ch = if img_h - y < core { img_h - y } else { core }
+        let x: u32 = 0u32
+        while x < img_w {
+            let cw = if img_w - x < core { img_w - x } else { core }
+            let left_halo = if halo_px < x { halo_px } else { x }
+            let right_target = x + cw + halo_px
+            let right_end = if right_target < img_w { right_target } else { img_w }
+            let top_halo = if halo_px < y { halo_px } else { y }
+            let bottom_target = y + ch + halo_px
+            let bottom_end = if bottom_target < img_h { bottom_target } else { img_h }
+            let in_x = x - left_halo
+            let in_y = y - top_halo
+            let in_w = right_end - in_x
+            let in_h = bottom_end - in_y
+            tiles.push(TileRect {
+                in_x: in_x,
+                in_y: in_y,
+                in_w: in_w,
+                in_h: in_h,
+                valid_x_off: left_halo,
+                valid_y_off: top_halo,
+                valid_w: cw,
+                valid_h: ch,
+                dst_x: x,
+                dst_y: y,
+            })
+            x += cw
+        }
+        y += ch
+    }
+    tiles
+}

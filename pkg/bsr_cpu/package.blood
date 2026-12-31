@@ -1,0 +1,11 @@
+// Pure FP32 CPU reference interpreter for .bsr models.
+// Used on host to verify exact numerical parity against PyTorch golden outputs
+// before debugging Vulkan shaders.
+// INVARIANT: caps: [] — zero host I/O, zero FFI.
+Package {
+    name: "bsr_cpu"
+    caps: []
+    deps: [
+        Dep { name: "bsr_format" }
+    ]
+}

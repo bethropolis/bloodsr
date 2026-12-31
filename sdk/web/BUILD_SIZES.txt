@@ -1,0 +1,5 @@
+BloodSR Web SDK sizes (2026-12-31T11:40:41Z)
+sdk/web/wasm/bloodsr_core.wasm   raw= 172777 bytes ( 168.7 KiB)  gzip9=  60697 bytes ( 59.3 KiB)
+sdk/web/dist/index.js            raw=  65106 bytes (  63.6 KiB)  gzip9=  18309 bytes ( 17.9 KiB)
+sdk/web/dist/worker.js           raw=  50261 bytes (  49.1 KiB)  gzip9=  13574 bytes ( 13.3 KiB)
+WASM imports=0 exports=10

@@ -1,0 +1,54 @@
+#version 460
+#include "common.glsl"
+
+// Winograd F(2x2, 3x3) stage 2: 16-bin batched GEMM M[uv] = U[uv] * V[uv] (FP16 storage,
+// FP32 accumulation). Processes up to 4 spatial tiles per 64-thread workgroup (4 groups of
+// 16 threads, one %4 channel group per thread). V and M share the same workspace (in-place):
+// all V channels for a tile are staged in shared memory before any M vector is written.
+// Weight layout: [16_uv][OUT_C4][IN_C4][4_in][4_out] FP16 (IN_C4 == OUT_C4 required).
+// Dispatch: ceil(TW / 4), TH, 1 (local_size_x=64)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint MAX_IC4 = 16u;
+shared vec4 s_v[4u * 16u * MAX_IC4];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint g = lid / 16u;
+    uint c4 = lid % 16u;
+    uint TW = (pc.width + 1u) / 2u;
+    uint TH = (pc.height + 1u) / 2u;
+    uint tx = gl_WorkGroupID.x * 4u + g;
+    uint ty = gl_WorkGroupID.y;
+    bool tile_valid = (tx < TW && ty < TH);
+
+    BufF16Vec4 ws = BufF16Vec4(pc.src0_ptr);
+
+    if (tile_valid && c4 < IN_C4 && IN_C4 <= MAX_IC4) {
+        uint tile = ty * TW + tx;
+        uint base = tile * 16u * IN_C4;
+        for (uint uv = 0u; uv < 16u; ++uv) {
+            s_v[(g * 16u + uv) * MAX_IC4 + c4] = vec4(ws.v[base + uv * IN_C4 + c4]);
+        }
+    }
+    barrier();
+
+    if (tile_valid && c4 < OUT_C4 && IN_C4 <= MAX_IC4 && OUT_C4 == IN_C4) {
+        uint tile = ty * TW + tx;
+        uint base = tile * 16u * IN_C4;
+        for (uint uv = 0u; uv < 16u; ++uv) {
+            vec4 acc = vec4(0.0);
+            for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                vec4 pin = s_v[(g * 16u + uv) * MAX_IC4 + ic4];
+                uint64_t w_off = pc.weight_ptr +
+                    (uint64_t(uv * OUT_C4 + c4) * uint64_t(IN_C4) + uint64_t(ic4)) * 32ul;
+                BufWeightF16Mat4 wblk = BufWeightF16Mat4(w_off);
+                acc = fma(vec4(pin.x), vec4(wblk.row[0]), acc);
+                acc = fma(vec4(pin.y), vec4(wblk.row[1]), acc);
+                acc = fma(vec4(pin.z), vec4(wblk.row[2]), acc);
+                acc = fma(vec4(pin.w), vec4(wblk.row[3]), acc);
+            }
+            ws.v[base + uv * IN_C4 + c4] = f16vec4(acc);
+        }
+    }
+}

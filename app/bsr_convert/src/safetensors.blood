@@ -1,0 +1,176 @@
+namespace bsr_convert.safetensors
+
+// .safetensors reader: 8-byte LE header length, UTF-8 JSON header, raw tensor slab.
+// Supports F32, F16, BF16 (and F64) tensors; "__metadata__" is ignored.
+
+priv const MAX_SAFETENSORS_HEADER: u64 = 67108864u64 // 64 MiB
+
+priv fn parse_tensor(
+    name: str,
+    val: std.json.Value,
+    blob: [u8],
+    data_base: u64,
+    data_len: u64,
+) -> bsr_convert.common.Tensor fails { bsr_convert.common.ConvertError } {
+    let dtype_code: u8 = 255u8
+    let rank: u64 = 0u64
+    let shape: [u64; 4] = [1u64, 1u64, 1u64, 1u64]
+    let start: u64 = 0u64
+    let end_off: u64 = 0u64
+    let has_offsets = false
+
+    match val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key = keys[i]
+                if key == "dtype" {
+                    match values[i] {
+                        .Str { value } => {
+                            if value == "F32" {
+                                dtype_code = bsr_convert.common.DTYPE_F32
+                            } else if value == "F16" {
+                                dtype_code = bsr_convert.common.DTYPE_F16
+                            } else if value == "BF16" {
+                                dtype_code = bsr_convert.common.DTYPE_BF16
+                            } else if value == "F64" {
+                                dtype_code = bsr_convert.common.DTYPE_F64
+                            } else {
+                                fail bsr_convert.common.ConvertError { message: "safetensors: unsupported dtype for `${name}`" }
+                            }
+                        }
+                        _ => fail bsr_convert.common.ConvertError { message: "safetensors: invalid dtype for `${name}`" },
+                    }
+                } else if key == "shape" {
+                    match values[i] {
+                        .List { items } => {
+                            rank = items.len()
+                            if rank > 4u64 {
+                                fail bsr_convert.common.ConvertError { message: "safetensors: tensor `${name}` has rank > 4" }
+                            }
+                            let j: u64 = 0u64
+                            while j < rank {
+                                match items[j].as_u64() {
+                                    .Some(d) => shape[j] = d,
+                                    .None => fail bsr_convert.common.ConvertError { message: "safetensors: invalid shape for `${name}`" },
+                                }
+                                j += 1u64
+                            }
+                        }
+                        _ => fail bsr_convert.common.ConvertError { message: "safetensors: invalid shape for `${name}`" },
+                    }
+                } else if key == "data_offsets" {
+                    match values[i] {
+                        .List { items } => {
+                            if items.len() != 2u64 {
+                                fail bsr_convert.common.ConvertError { message: "safetensors: invalid data_offsets for `${name}`" }
+                            }
+                            match items[0u64].as_u64() {
+                                .Some(a) => start = a,
+                                .None => fail bsr_convert.common.ConvertError { message: "safetensors: invalid data_offsets for `${name}`" },
+                            }
+                            match items[1u64].as_u64() {
+                                .Some(b) => end_off = b,
+                                .None => fail bsr_convert.common.ConvertError { message: "safetensors: invalid data_offsets for `${name}`" },
+                            }
+                            has_offsets = true
+                        }
+                        _ => fail bsr_convert.common.ConvertError { message: "safetensors: invalid data_offsets for `${name}`" },
+                    }
+                }
+                i += 1u64
+            }
+        }
+        _ => fail bsr_convert.common.ConvertError { message: "safetensors: tensor entry `${name}` is not an object" },
+    }
+
+    if dtype_code == 255u8 || !has_offsets {
+        fail bsr_convert.common.ConvertError { message: "safetensors: tensor `${name}` is missing dtype/data_offsets" }
+    }
+    let elem_bytes: u64 = if dtype_code == bsr_convert.common.DTYPE_F32 {
+        4u64
+    } else if dtype_code == bsr_convert.common.DTYPE_F16 || dtype_code == bsr_convert.common.DTYPE_BF16 {
+        2u64
+    } else {
+        8u64
+    }
+    if start > end_off || end_off > data_len {
+        fail bsr_convert.common.ConvertError { message: "safetensors: data_offsets out of bounds for `${name}`" }
+    }
+    let span = end_off - start
+    let numel: u64 = 1u64
+    let dj: u64 = 0u64
+    while dj < rank {
+        let d = shape[dj]
+        if d != 0u64 && numel > 18446744073709551615u64 / d {
+            fail bsr_convert.common.ConvertError { message: "safetensors: shape overflow for `${name}`" }
+        }
+        numel = numel * d
+        dj += 1u64
+    }
+    if numel > span / elem_bytes {
+        fail bsr_convert.common.ConvertError { message: "safetensors: tensor `${name}` data is truncated" }
+    }
+
+    let data_vec: Vec<f32> = Vec.with_capacity<f32>(numel)
+    let base = data_base + start
+    let k: u64 = 0u64
+    while k < numel {
+        let off = base + k * elem_bytes
+        if dtype_code == bsr_convert.common.DTYPE_F32 {
+            data_vec.push(std.f32.from_bits(bsr_convert.common.rd_u32(blob, off)))
+        } else if dtype_code == bsr_convert.common.DTYPE_F16 {
+            data_vec.push(std.f16.from_bits(bsr_convert.common.rd_u16(blob, off)).to_f32())
+        } else if dtype_code == bsr_convert.common.DTYPE_BF16 {
+            let bits = bsr_convert.common.rd_u16(blob, off).to_u32() << 16u32
+            data_vec.push(std.f32.from_bits(bits))
+        } else {
+            data_vec.push(bsr_convert.common.rd_f64(blob, off).to_f32())
+        }
+        k += 1u64
+    }
+    bsr_convert.common.Tensor {
+        name: name.clone(),
+        dtype: dtype_code,
+        rank: rank,
+        shape: shape,
+        data: move data_vec,
+    }
+}
+
+pub fn parse_safetensors(blob: [u8]) -> Vec<bsr_convert.common.Tensor> fails { bsr_convert.common.ConvertError } {
+    if blob.len() < 8u64 {
+        fail bsr_convert.common.ConvertError { message: "safetensors: file smaller than 8-byte header length" }
+    }
+    let header_len = bsr_convert.common.rd_u64(blob, 0u64)
+    if header_len > MAX_SAFETENSORS_HEADER {
+        fail bsr_convert.common.ConvertError { message: "safetensors: header exceeds 64 MiB cap" }
+    }
+    if header_len > blob.len() - 8u64 {
+        fail bsr_convert.common.ConvertError { message: "safetensors: header extends past end of file" }
+    }
+    let header = blob[8u64..8u64 + header_len]
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(header)?
+    } catch {
+        _ => fail bsr_convert.common.ConvertError { message: "safetensors: invalid JSON header" }
+    }
+    let tensors: Vec<bsr_convert.common.Tensor> = Vec.new<bsr_convert.common.Tensor>()
+    let data_base = 8u64 + header_len
+    let data_len = blob.len() - data_base
+    match root {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let name = keys[i]
+                if name != "__metadata__" {
+                    let t = parse_tensor(name, values[i], blob, data_base, data_len)?
+                    tensors.push(move t)
+                }
+                i += 1u64
+            }
+        }
+        _ => fail bsr_convert.common.ConvertError { message: "safetensors: header must be a JSON object" },
+    }
+    tensors
+}

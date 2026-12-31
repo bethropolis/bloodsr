@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodSR Web SDK — Live Smoke Demo</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1117; --panel:#161b22; --line:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --good:#3fb950; --bad:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 18px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: #c9d1d9; }
+  p.sub { margin: 0 0 18px; color: var(--muted); }
+  code { background:#0b0f14; border:1px solid var(--line); border-radius:4px; padding:1px 5px; }
+  .grid { display:grid; grid-template-columns: minmax(280px, 360px) 1fr; gap:16px; align-items:start; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  label { color:var(--muted); font-size:12px; display:block; margin-bottom:4px; }
+  select, input[type=number] { width:100%; background:#0d1117; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 8px; font:inherit; }
+  .field { flex:1 1 100%; margin-bottom:10px; }
+  .field.half { flex:1 1 130px; margin-bottom:0; }
+  button, .filebtn { display:inline-flex; align-items:center; justify-content:center; background:#21262d; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 11px; cursor:pointer; font:inherit; }
+  button:hover, .filebtn:hover { border-color:#8b949e; }
+  button.primary { background:#1f6feb; border-color:#388bfd; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input[type=file] { display:none; }
+  .check { display:flex; align-items:center; gap:8px; color:var(--text); font-size:13px; margin:10px 0 2px; }
+  .status { min-height:20px; color:var(--muted); font-size:12px; margin-top:10px; }
+  .error { color:var(--bad); white-space:pre-wrap; font-size:12px; margin-top:8px; }
+  .badges { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0 10px; }
+  .badge { background:#1f6feb22; border:1px solid #388bfd66; color:#79c0ff; border-radius:999px; padding:2px 8px; font-size:11px; }
+  .badge.good { background:#3fb95022; border-color:#3fb95066; color:#7ee787; }
+  .meta dl { display:grid; grid-template-columns: 110px 1fr; gap:4px 10px; margin:0; font-size:12px; }
+  .meta dt { color:var(--muted); }
+  .meta dd { margin:0; overflow-wrap:anywhere; }
+  .meta a { color:#79c0ff; }
+  details { margin-top:10px; font-size:12px; color:var(--muted); }
+  pre { white-space:pre-wrap; word-break:break-word; background:#0b0f14; border:1px solid var(--line); border-radius:6px; padding:8px; max-height:180px; overflow:auto; }
+  .dropzone { border:1px dashed #484f58; border-radius:8px; padding:10px; text-align:center; color:var(--muted); transition:border-color .15s, background .15s; cursor:pointer; }
+  .dropzone.drag { border-color:var(--accent); background:#1f6feb18; color:var(--text); }
+  .compare-wrap { position:relative; }
+  .compare { position:relative; width:100%; max-width:848px; margin:0 auto; aspect-ratio: 424 / 600; background:#0b0f14; border:1px solid var(--line); border-radius:10px; overflow:hidden; touch-action:none; user-select:none; }
+  .compare canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  #canvasOut { clip-path: inset(0 0 0 50%); }
+  #divider { position:absolute; top:0; bottom:0; left:50%; width:2px; margin-left:-1px; background:#fff; box-shadow:0 0 0 1px #0008; pointer-events:none; }
+  .tag { position:absolute; top:10px; background:#000b; border:1px solid #ffffff33; border-radius:5px; padding:3px 7px; font-size:11px; pointer-events:none; }
+  #tagOrig { left:10px; } #tagOut { right:10px; }
+  #hint { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:20px; color:var(--muted); pointer-events:none; }
+  .splitbar { max-width:848px; margin:10px auto 0; display:flex; align-items:center; gap:10px; color:var(--muted); font-size:12px; }
+  .splitbar input[type=range] { flex:1; accent-color:var(--accent); }
+  .result { max-width:848px; margin:10px auto 0; font-size:12px; color:var(--muted); min-height:18px; white-space:pre-wrap; }
+  .progress { max-width:848px; margin:8px auto 0; height:4px; background:#21262d; border-radius:2px; overflow:hidden; display:none; }
+  .progress > div { height:100%; width:0%; background:var(--accent); transition:width .1s linear; }
+  .help { margin-top:14px; color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BloodSR Web SDK — Live Smoke Demo</h1>
+  <p class="sub">Static single-page test for <code>@bloodsr/web</code>: WebGPU f16/f32 + CPU-WASM fallback, Web Worker, <code>OffscreenCanvas</code>/<code>ImageBitmap</code>, and Zone 2 metadata via <code>get_model_metadata()</code>.</p>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Model &amp; options</h2>
+      <div class="field">
+        <label for="modelSelect">Model (.bsr)</label>
+        <select id="modelSelect">
+          <option value="../../site/public/models/courspan_32ch_4b_2tap_s2.bsr" selected>CourSPAN 2x S2 (MIT, 275.22 KiB)</option>
+          <option value="../c_abi/fixtures/bloodsr-synthetic-2x.bsr">Synthetic 2x smoke-test fixture (MIT, 35.3 KiB)</option>
+        </select>
+      </div>
+      <div class="row">
+        <button id="loadModelBtn" class="primary" type="button">Load model</button>
+        <label class="filebtn" for="modelFile">Load local .bsr…</label>
+        <input id="modelFile" type="file" accept=".bsr,application/octet-stream">
+      </div>
+      <div class="field">
+        <label for="mode">Compute mode</label>
+        <select id="mode">
+          <option value="f16">WebGPU f16 — FP16 storage, FP32 accumulation</option>
+          <option value="f32">WebGPU f32 fallback — unpack FP16 weights</option>
+          <option value="cpu">CPU-WASM fallback — FP32 oracle</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="field half">
+          <label for="alpha">Alpha policy</label>
+          <select id="alpha">
+            <option value="opaque">opaque (α = 255)</option>
+            <option value="preserve">preserve (nearest-neighbor α)</option>
+          </select>
+        </div>
+        <div class="field half">
+          <label for="tile">Tile size (0 = full frame)</label>
+          <input id="tile" type="number" min="0" step="16" value="0">
+        </div>
+      </div>
+      <label class="check"><input id="worker" type="checkbox" checked> Use Web Worker (<code>OffscreenCanvas</code> / <code>ImageBitmap</code>)</label>
+      <div class="status" id="status">Model not loaded yet (lazy) — load it or drop a cover.</div>
+      <div class="error" id="error"></div>
+
+      <h2 style="margin-top:16px">Zone 2 metadata</h2>
+      <div class="badges" id="badges"></div>
+      <div class="meta"><dl id="meta"></dl></div>
+      <details><summary>Raw Zone 2 metadata JSON (from get_model_metadata())</summary><pre id="rawMeta"></pre></details>
+    </section>
+
+    <section class="card">
+      <h2>Image drag-and-drop → 2× upscale</h2>
+      <div class="dropzone" id="dropzone">Drop a WebP / PNG / JPG image here, or click to choose a file. Dropping a <code>.bsr</code> file also loads it as the model.</div>
+      <input id="coverInput" type="file" accept="image/*">
+      <div class="compare-wrap" style="margin-top:12px">
+        <div class="compare" id="compare">
+          <canvas id="canvasOrig" width="1" height="1"></canvas>
+          <canvas id="canvasOut" width="1" height="1"></canvas>
+          <div id="divider"></div>
+          <div class="tag" id="tagOrig">Original · bilinear 2×</div>
+          <div class="tag" id="tagOut">Upscaled 2×</div>
+          <div id="hint">Drop an image cover to start</div>
+        </div>
+      </div>
+      <div class="splitbar">
+        <span>split</span>
+        <input id="splitRange" type="range" min="0" max="100" value="50">
+        <span id="splitPct">50%</span>
+      </div>
+      <div class="result" id="result"></div>
+      <div class="progress" id="progress"><div id="progressBar"></div></div>
+      <div class="help">Serve the repository root and open <code>http://localhost:8000/sdk/web/demo.html</code> (for example <code>python3 -m http.server 8000</code> from the repo root). The worker uses <code>dist/worker.js</code> and <code>wasm/bloodsr_core.wasm</code> by default.</div>
+    </section>
+  </div>
+</main>
+
+<script type="module">
+import { Bloodsr, get_model_metadata } from "./dist/index.js";
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  modelSelect: $("modelSelect"), loadModelBtn: $("loadModelBtn"), modelFile: $("modelFile"), mode: $("mode"), alpha: $("alpha"),
+  tile: $("tile"), worker: $("worker"), status: $("status"), error: $("error"),
+  badges: $("badges"), meta: $("meta"), rawMeta: $("rawMeta"),
+  dropzone: $("dropzone"), coverInput: $("coverInput"),
+  compare: $("compare"), canvasOrig: $("canvasOrig"), canvasOut: $("canvasOut"),
+  divider: $("divider"), hint: $("hint"), splitRange: $("splitRange"), splitPct: $("splitPct"),
+  result: $("result"), progress: $("progress"), progressBar: $("progressBar"),
+};
+
+let client = null;
+let modelBytes = null;
+let modelInfo = null;
+let currentCover = null;
+let runSeq = 0;
+let loadSeq = 0;
+let split = 50;
+
+function setStatus(text) { els.status.textContent = text; }
+function showError(err) { els.error.textContent = err ? String(err && err.message ? err.message : err) : ""; }
+
+function clearChildren(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+function renderMetadata(info) {
+  modelInfo = info;
+  clearChildren(els.meta);
+  clearChildren(els.badges);
+  const badge = (text, good = false) => {
+    const b = document.createElement("span");
+    b.className = "badge" + (good ? " good" : "");
+    b.textContent = text;
+    els.badges.appendChild(b);
+  };
+  if (info.license) badge(info.license, true);
+  if (info.creator_attribution) badge("by " + info.creator_attribution, true);
+  if (info.arch) badge(info.arch);
+  if (info.mode) badge(info.mode);
+  const rows = [
+    ["model_name", info.model_name],
+    ["arch / mode", [info.arch, info.mode].filter(Boolean).join(" / ")],
+    ["license", info.license],
+    ["creator", info.creator_attribution],
+    ["source", info.source_url],
+    ["source sha256", info.source_pth_sha256],
+    ["converter", info.converter_version],
+  ];
+  for (const [k, v] of rows) {
+    if (!v) continue;
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd");
+    if (k === "source" && /^https?:\/\//i.test(v)) {
+      const a = document.createElement("a");
+      a.href = v; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = v;
+      dd.appendChild(a);
+    } else {
+      dd.textContent = v;
+    }
+    els.meta.append(dt, dd);
+  }
+  els.rawMeta.textContent = JSON.stringify(info.raw, null, 2);
+}
+
+async function ensureClient() {
+  if (!client) {
+    client = await Bloodsr.create({ useWorker: els.worker.checked });
+  }
+  return client;
+}
+
+async function recreateClient() {
+  if (client) {
+    try { await client.dispose(); } catch { /* ignore */ }
+    client = null;
+  }
+  return await ensureClient();
+}
+
+async function loadModel(source) {
+  const seq = ++loadSeq;
+  showError("");
+  setStatus("Loading model…");
+  try {
+    const bytes = source instanceof Uint8Array
+      ? source.slice()
+      : source instanceof Blob
+        ? new Uint8Array(await source.arrayBuffer())
+        : new Uint8Array(await (await fetch(source)).arrayBuffer());
+    // Read Zone 2 provenance through the exported Blood-backed get_model_metadata().
+    const info = await get_model_metadata(bytes);
+    if (seq !== loadSeq) return;
+    const c = await ensureClient();
+    await c.loadModel(bytes);
+    if (seq !== loadSeq) return;
+    modelBytes = bytes;
+    renderMetadata(info);
+    setStatus(`Loaded ${info.model_name || "model"} (${(bytes.length / 1024).toFixed(1)} KiB)`);
+    if (currentCover) await runUpscale();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    modelBytes = null;
+    setStatus("Model load failed");
+    showError(err);
+  }
+}
+
+function parseConfig() {
+  const mode = els.mode.value;
+  const alpha_policy = els.alpha.value;
+  const tile_size = Math.max(0, Number(els.tile.value) || 0);
+  if (mode === "cpu") return { backend: "cpu", precision: "f32", alpha_policy, tile_size };
+  if (mode === "f32") return { backend: "auto", precision: "f32", alpha_policy, tile_size };
+  return { backend: "auto", precision: "f16", alpha_policy, tile_size };
+}
+
+async function runUpscale() {
+  if (!modelBytes || !currentCover) return;
+  const seq = ++runSeq;
+  showError("");
+  els.progress.style.display = "block";
+  els.progressBar.style.width = "0%";
+  els.result.textContent = "Upscaling…";
+  setStatus("Running inference…");
+  let inputBitmap = null;
+  try {
+    const c = await ensureClient();
+    const [origBitmap, inBitmap] = await Promise.all([
+      createImageBitmap(currentCover),
+      createImageBitmap(currentCover),
+    ]);
+    inputBitmap = inBitmap;
+    const outW = origBitmap.width * 2;
+    const outH = origBitmap.height * 2;
+
+    // Bottom layer: original image scaled to output resolution for split comparison.
+    els.compare.style.aspectRatio = `${outW} / ${outH}`;
+    els.canvasOrig.width = outW;
+    els.canvasOrig.height = outH;
+    const octx = els.canvasOrig.getContext("2d");
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = "high";
+    octx.drawImage(origBitmap, 0, 0, outW, outH);
+    if (typeof origBitmap.close === "function") origBitmap.close();
+
+    const cfg = parseConfig();
+    const progress = (ev) => {
+      if (seq !== runSeq) return;
+      if (ev.total > 0) {
+        els.progressBar.style.width = Math.min(100, Math.round((ev.done / ev.total) * 100)) + "%";
+      }
+      els.status.textContent = `Running: ${ev.stage} ${ev.done}/${ev.total}`;
+    };
+    const res = await c.upscaleImageBitmap(inBitmap, { ...cfg, progress });
+    inputBitmap = null;
+    if (seq !== runSeq) {
+      if (res.bitmap && typeof res.bitmap.close === "function") res.bitmap.close();
+      return;
+    }
+    els.canvasOut.width = res.width;
+    els.canvasOut.height = res.height;
+    const ctx = els.canvasOut.getContext("2d");
+    ctx.drawImage(res.bitmap, 0, 0);
+    if (typeof res.bitmap.close === "function") res.bitmap.close();
+    if (typeof res.bitmap === "object") { /* transferred close already */ }
+
+    els.hint.style.display = "none";
+    els.compare.dataset.hasImage = "1";
+    const resolved = res.resolved || `${res.backend} · ${res.precision}`;
+    const fallback = res.fallbacks && res.fallbacks.length ? ` · fallback: ${res.fallbacks.join("; ")}` : "";
+    els.result.textContent = `${res.width}×${res.height} · ${resolved} · canary=${res.canary ?? "?"}${fallback} · ${res.ms.toFixed(1)} ms · mode=${els.mode.value} · worker=${els.worker.checked}`;
+    els.status.textContent = "Done";
+    els.progressBar.style.width = "100%";
+    setTimeout(() => { if (seq === runSeq) els.progress.style.display = "none"; }, 400);
+  } catch (err) {
+    if (inputBitmap && typeof inputBitmap.close === "function") inputBitmap.close();
+    if (seq === runSeq) {
+      setStatus("Inference failed");
+      els.result.textContent = "";
+      showError(err);
+    }
+  }
+}
+
+async function setCover(file) {
+  if (!file) return;
+  if (file.name && file.name.toLowerCase().endsWith(".bsr")) {
+    await loadModel(file);
+    return;
+  }
+  if (file.type && !file.type.startsWith("image/")) {
+    showError("Please drop an image file (WebP, PNG, JPG, …)");
+    return;
+  }
+  currentCover = file;
+  showError("");
+  setStatus(`Cover: ${file.name || "image"} (${(file.size / 1024).toFixed(1)} KiB)`);
+  if (!modelBytes) {
+    // Lazy-load the WASM core + selected .bsr on first use; loadModel() runs the cover after load.
+    await loadModel(els.modelSelect.value);
+  } else {
+    await runUpscale();
+  }
+}
+
+function setSplit(pct) {
+  split = Math.max(0, Math.min(100, Number(pct) || 0));
+  els.splitRange.value = String(Math.round(split));
+  els.splitPct.textContent = Math.round(split) + "%";
+  els.divider.style.left = split + "%";
+  els.canvasOut.style.clipPath = `inset(0 0 0 ${split}%)`;
+}
+
+els.splitRange.addEventListener("input", () => setSplit(els.splitRange.value));
+els.compare.addEventListener("pointerdown", (ev) => {
+  if (els.compare.dataset.hasImage !== "1") return;
+  els.compare.setPointerCapture(ev.pointerId);
+  const evt = (e) => {
+    const r = els.compare.getBoundingClientRect();
+    setSplit(((e.clientX - r.left) / r.width) * 100);
+  };
+  evt(ev);
+  const move = (e) => evt(e);
+  const up = () => {
+    els.compare.removeEventListener("pointermove", move);
+    els.compare.removeEventListener("pointerup", up);
+    els.compare.removeEventListener("pointercancel", up);
+  };
+  els.compare.addEventListener("pointermove", move);
+  els.compare.addEventListener("pointerup", up);
+  els.compare.addEventListener("pointercancel", up);
+});
+
+// Model loading controls (lazy: nothing is fetched until the user loads a model or drops a cover).
+els.loadModelBtn.addEventListener("click", () => {
+  if (els.modelSelect.value) loadModel(els.modelSelect.value);
+});
+els.modelSelect.addEventListener("change", () => {
+  if (els.modelSelect.value) loadModel(els.modelSelect.value);
+});
+els.modelFile.addEventListener("change", () => {
+  const f = els.modelFile.files && els.modelFile.files[0];
+  if (f) loadModel(f);
+});
+els.mode.addEventListener("change", () => { if (modelBytes && currentCover) runUpscale(); });
+els.alpha.addEventListener("change", () => { if (modelBytes && currentCover) runUpscale(); });
+els.tile.addEventListener("change", () => { if (modelBytes && currentCover) runUpscale(); });
+els.worker.addEventListener("change", async () => {
+  setStatus("Switching worker mode…");
+  try {
+    await recreateClient();
+    if (modelBytes) await client.loadModel(modelBytes);
+    if (modelBytes && currentCover) await runUpscale();
+    else setStatus("Worker mode switched");
+  } catch (err) {
+    showError(err);
+  }
+});
+
+// Cover drag/drop and file picker.
+els.dropzone.addEventListener("click", () => els.coverInput.click());
+els.coverInput.addEventListener("change", () => {
+  const f = els.coverInput.files && els.coverInput.files[0];
+  if (f) setCover(f);
+  els.coverInput.value = "";
+});
+for (const target of [els.dropzone, els.compare]) {
+  target.addEventListener("dragover", (ev) => { ev.preventDefault(); els.dropzone.classList.add("drag"); });
+  target.addEventListener("dragleave", () => els.dropzone.classList.remove("drag"));
+  target.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    els.dropzone.classList.remove("drag");
+    const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (f) setCover(f);
+  });
+}
+
+setSplit(50);
+</script>
+</body>
+</html>

@@ -1,0 +1,103 @@
+#version 460
+#include "common.glsl"
+
+// Direct 3x3 O4 convolution with shared-memory halo staging.
+// Each 8x8 workgroup computes an 8x8 output patch for 4 output channels and stages the
+// 10x10 input halo (10x10 x IN_C4 f16vec4) in shared memory to eliminate overlapping
+// global input reads across threads.
+// Shared footprint at IN_C4 <= 16 (C <= 64): 10*10*16*8 = 12.8 KiB (< 16 KiB Vulkan min).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared f16vec4 s_tile[10u * 10u * 16u];
+
+void main() {
+    uint oc4 = gl_GlobalInvocationID.z;
+    if (oc4 >= OUT_C4) return;
+    uint ox0 = gl_WorkGroupID.x * 8u;
+    uint oy0 = gl_WorkGroupID.y * 8u;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint lid = ly * 8u + lx;
+
+    BufF16Vec4 src0 = BufF16Vec4(pc.src0_ptr);
+    BufF16Vec4 dst  = BufF16Vec4(pc.dst_ptr);
+    BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+    int W = int(pc.width);
+    int H = int(pc.height);
+
+    if (IN_C4 <= 16u) {
+        for (uint e = lid; e < 100u * IN_C4; e += 64u) {
+            uint c4 = e / 100u;
+            uint p = e % 100u;
+            uint sx = p % 10u;
+            uint sy = p / 10u;
+            int ix = int(ox0) + int(sx) - 1;
+            int iy = int(oy0) + int(sy) - 1;
+            f16vec4 v = f16vec4(0.0);
+            if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+                v = src0.v[(uint(iy) * pc.width + uint(ix)) * IN_C4 + c4];
+            }
+            s_tile[p * 16u + c4] = v;
+        }
+        barrier();
+    }
+
+    uint px = ox0 + lx;
+    uint py = oy0 + ly;
+    if (px >= pc.width || py >= pc.height) return;
+
+    vec4 acc = (pc.bias_ptr != 0ul) ? bias_buf.v[oc4] : vec4(0.0);
+
+    if (IN_C4 <= 16u) {
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                uint64_t w_khw = pc.weight_ptr +
+                    (uint64_t(oc4) * 9ul + uint64_t(ky * 3u + kx)) * uint64_t(IN_C4) * 32ul;
+                uint p = (ly + ky) * 10u + (lx + kx);
+                for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                    vec4 pin = vec4(s_tile[p * 16u + ic4]);
+                    BufWeightF16Mat4 wblk = BufWeightF16Mat4(w_khw + uint64_t(ic4) * 32ul);
+                    acc = fma(vec4(pin.x), vec4(wblk.row[0]), acc);
+                    acc = fma(vec4(pin.y), vec4(wblk.row[1]), acc);
+                    acc = fma(vec4(pin.z), vec4(wblk.row[2]), acc);
+                    acc = fma(vec4(pin.w), vec4(wblk.row[3]), acc);
+                }
+            }
+        }
+    } else {
+        // Fallback path for wider channels: direct global loads (no shared staging).
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            int iy = int(py) + int(ky) - 1;
+            if (iy < 0 || iy >= H) continue;
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                int ix = int(px) + int(kx) - 1;
+                if (ix < 0 || ix >= W) continue;
+                uint64_t w_khw = pc.weight_ptr +
+                    (uint64_t(oc4) * 9ul + uint64_t(ky * 3u + kx)) * uint64_t(IN_C4) * 32ul;
+                uint in_base = (uint(iy) * pc.width + uint(ix)) * IN_C4;
+                for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                    vec4 pin = vec4(src0.v[in_base + ic4]);
+                    BufWeightF16Mat4 wblk = BufWeightF16Mat4(w_khw + uint64_t(ic4) * 32ul);
+                    acc = fma(vec4(pin.x), vec4(wblk.row[0]), acc);
+                    acc = fma(vec4(pin.y), vec4(wblk.row[1]), acc);
+                    acc = fma(vec4(pin.z), vec4(wblk.row[2]), acc);
+                    acc = fma(vec4(pin.w), vec4(wblk.row[3]), acc);
+                }
+            }
+        }
+    }
+
+    uint out_idx = (py * pc.width + px) * OUT_C4 + oc4;
+    vec4 v = apply_activation(acc, oc4);
+    float alpha = uintBitsToFloat(ALPHA_BITS);
+    if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
+        BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+        vec4 skip = vec4(src1.v[out_idx]);
+        vec4 sim_att = (vec4(1.0) / (vec4(1.0) + exp(-v))) + vec4(alpha);
+        v = (v + skip) * sim_att;
+    } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
+        BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+        v += vec4(src1.v[out_idx]);
+    }
+    dst.v[out_idx] = f16vec4(v);
+}
