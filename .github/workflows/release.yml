@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Resolve release tag
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          case "$TAG" in
+            v*.*.*) ;;
+            *) echo "ERROR: release tag must match v*.*.* (got: $TAG)" >&2; exit 1 ;;
+          esac
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Generate release notes with git-cliff
+        id: git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure wasm-ld is available
+        run: |
+          set -euo pipefail
+          LD="$(command -v wasm-ld || find "$HOME/.rustup" /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$LD" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+            LD="$(command -v wasm-ld || find /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "$LD"
+          echo "BLOOD_WASM_LD=$LD" >> "$GITHUB_ENV"
+
+      - name: Build Web SDK, site, and native C ABI artifacts
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          ./scripts/build_web.sh
+          (cd site && bun install --frozen-lockfile && bun run build)
+          mkdir -p target
+          blood build bsr_cabi --emit cdylib --release -o target/libbloodsr.so
+          blood build bsr_convert.main.main --release -o target/bsr_convert
+          strip --strip-all target/libbloodsr.so target/bsr_convert || true
+          test -f target/libbloodsr.so
+          test -f target/bsr_convert
+          test -f site/dist/index.html
+
+      - name: Package release archives
+        run: |
+          set -euo pipefail
+          TAG="$TAG"
+
+          # Web SDK: built bundles + WASM core + package metadata/README
+          tar -czf "target/bloodsr-web-sdk-${TAG}.tar.gz" \
+            -C sdk/web dist wasm package.json README.md
+
+          # C ABI: public headers, README, and host library/converter built above
+          STAGE="target/bloodsr-c-abi"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp sdk/c_abi/bloodsr.h sdk/c_abi/bsr_format.h sdk/c_abi/README.md "$STAGE/"
+          cp target/libbloodsr.so target/bsr_convert "$STAGE/"
+          tar -czf "target/bloodsr-c-abi-${TAG}.tar.gz" -C "$STAGE" .
+
+          # Static site bundle
+          tar -czf "target/bloodsr-site-${TAG}.tar.gz" -C site/dist .
+
+          # Checksums for every uploaded release asset (excluding checksum file itself)
+          (cd target && sha256sum \
+            "bloodsr-web-sdk-${TAG}.tar.gz" \
+            "bloodsr-c-abi-${TAG}.tar.gz" \
+            "bloodsr-site-${TAG}.tar.gz" > SHA256SUMS.txt)
+          cat target/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          body: ${{ steps.git-cliff.outputs.content }}
+          draft: false
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            target/bloodsr-web-sdk-${{ env.TAG }}.tar.gz
+            target/bloodsr-c-abi-${{ env.TAG }}.tar.gz
+            target/bloodsr-site-${{ env.TAG }}.tar.gz
+            target/SHA256SUMS.txt

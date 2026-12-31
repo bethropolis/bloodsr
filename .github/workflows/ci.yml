@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tracked-file and model-distribution hygiene
+        run: |
+          set -euo pipefail
+          # No internal planning/handoff files or release staging folders.
+          if git ls-files | grep -Ei '(^|/)(bloodsr-handoff|courspan_hf_release|docs/inspection)(/|$)|(^|/)(AGENTS\.md|THIRD_PARTY_MODELS\.md|MILESTONES\.md|PROJECT_GOAL\.md|tree\.txt|codebase\.xml|bloodsr-site-kit-v2\.zip)$'; then
+            echo "ERROR: internal/planning files are tracked" >&2
+            exit 1
+          fi
+          # No checkpoints or local model artifacts.
+          if git ls-files | grep -Ei '\.(pth|pt|ckpt|safetensors)$'; then
+            echo "ERROR: checkpoint files are tracked" >&2
+            exit 1
+          fi
+          # No disallowed third-party model binaries or references in tracked text.
+          if git ls-files | grep -Ei '(^|/)(compact|span)_(o8|direct|winograd)_f16\.bsr$'; then
+            echo "ERROR: third-party model binary is tracked" >&2
+            exit 1
+          fi
+          if git grep -InE 'HFA2k|LUDVAE|span_o8_f16\.bsr|compact_(o8|direct|winograd)_f16\.bsr|THIRD_PARTY_MODELS' -- . ':(exclude).github/workflows/ci.yml'; then
+            echo "ERROR: disallowed third-party model reference in tracked files" >&2
+            exit 1
+          fi
+          # Only intentional demo/test fixtures may be tracked.
+          test -f site/public/models/courspan_32ch_4b_2tap_s2.bsr
+          test -f site/public/models/bloodsr-synthetic-2x.bsr
+          test -f sdk/c_abi/fixtures/bloodsr-synthetic-2x.bsr
+          test -f tools/bsr_convert/fixtures/bsr_v1_roundtrip.bsr
+          bash -n scripts/*.sh
+
+      - uses: astral-sh/setup-uv@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Python test dependencies
+        run: uv sync --frozen
+      - name: Run schema/round-trip tests
+        run: ./scripts/test_schema.sh
+
+  python-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install Python dependencies
+        run: uv sync --frozen
+      - name: Run Python converter/schema unit tests
+        run: .venv/bin/python -m unittest discover -s tools/bsr_convert -v
+
+  shaders:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GLSL/SPIR-V validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools
+      - name: Validate every GLSL compute shader
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci-spv
+          for src in shaders/*.comp; do
+            name="$(basename "$src" .comp)"
+            out="build/ci-spv/${name}.spv"
+            glslangValidator -V --target-env vulkan1.2 -Ishaders "$src" -o "$out"
+            spirv-val --target-env vulkan1.2 "$out"
+            echo "validated $src"
+          done
+
+  web-sdk:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact: web-sdk-build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Ensure wasm-ld is available
+        run: |
+          set -euo pipefail
+          LD="$(command -v wasm-ld || find "$HOME/.rustup" /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$LD" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+            LD="$(command -v wasm-ld || find /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "$LD"
+          echo "BLOOD_WASM_LD=$LD" >> "$GITHUB_ENV"
+      - name: Build Web SDK (WASM core + JS bundles)
+        run: ./scripts/build_web.sh
+      - name: Run headless Web SDK tests
+        run: |
+          set -euo pipefail
+          bun sdk/web/test/bsr_format_roundtrip.mjs
+          bun sdk/web/test/smoke_cpu.mjs
+          bun sdk/web/test/smoke_worker.mjs
+          bun sdk/web/test/smoke_canary.mjs
+      - name: Upload built Web SDK for the site job
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-sdk-build
+          path: |
+            sdk/web/wasm/bloodsr_core.wasm
+            sdk/web/dist/index.js
+            sdk/web/dist/worker.js
+          if-no-files-found: error
+
+  site:
+    runs-on: ubuntu-latest
+    needs: web-sdk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Download built Web SDK
+        uses: actions/download-artifact@v4
+        with:
+          name: web-sdk-build
+          path: sdk/web
+      - name: Install site dependencies and build Astro site
+        run: |
+          cd site
+          bun install --frozen-lockfile
+          bun run build
+      - name: Verify built demo models and assets
+        run: |
+          set -euo pipefail
+          test -f site/dist/index.html
+          test -f site/dist/models/courspan_32ch_4b_2tap_s2.bsr
+          test -f site/dist/models/bloodsr-synthetic-2x.bsr
+          test -f site/dist/sdk/index.js
+          test -f site/dist/sdk/worker.js
+          test -f site/dist/sdk/bloodsr_core.wasm
+
+  c-abi-and-blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build tools and a software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libvulkan1 mesa-vulkan-drivers
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood workspace checks and native builds
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood check
+          blood test
+          mkdir -p target
+          blood build bsr_convert.main.main --release -o target/bsr_convert
+          blood build bsr_cabi --emit cdylib --release -o target/libbloodsr.so
+          blood build bloodsr_cli.main --release -o target/bloodsr_cli
+          cc -std=c11 -O2 -Wall -Wextra -I sdk/c_abi \
+            sdk/c_abi/bsr_roundtrip_test.c -o target/test_bsr_roundtrip
+          target/test_bsr_roundtrip tools/bsr_convert/fixtures/bsr_v1_roundtrip.bsr
+          cc -std=c11 -O2 -Wall -Wextra -I sdk/c_abi sdk/c_abi/smoke_test.c \
+            -L target -lbloodsr -Wl,-rpath,"$PWD/target" -o target/test_cabi
+          target/test_cabi
+          ./scripts/check_seal.sh target/libbloodsr.so
+          ./scripts/check_seal.sh target/bsr_convert
+          ./scripts/check_seal.sh target/bloodsr_cli

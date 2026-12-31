@@ -1,0 +1,78 @@
+name: Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "sdk/web/**"
+      - "backends/webgpu_wasm/**"
+      - "scripts/build_web.sh"
+      - "scripts/sync_site_assets.sh"
+      - ".github/workflows/pages.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Guarded so the workflow stays green on private/free repositories until
+    # Pages is enabled and the repository variable ENABLE_PAGES is set to 'true'.
+    if: vars.ENABLE_PAGES == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Ensure wasm-ld is available
+        run: |
+          set -euo pipefail
+          LD="$(command -v wasm-ld || find "$HOME/.rustup" /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$LD" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+            LD="$(command -v wasm-ld || find /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "$LD"
+          echo "BLOOD_WASM_LD=$LD" >> "$GITHUB_ENV"
+      - uses: actions/configure-pages@v5
+        id: pages
+      - name: Build Web SDK
+        run: ./scripts/build_web.sh
+      - name: Build Astro site
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}/
+        run: |
+          set -euo pipefail
+          cd site
+          bun install --frozen-lockfile
+          bun run build
+          test -f dist/index.html
+          test -f dist/models/courspan_32ch_4b_2tap_s2.bsr
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    if: vars.ENABLE_PAGES == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
