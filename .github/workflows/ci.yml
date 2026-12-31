@@ -29,8 +29,8 @@ jobs:
             echo "ERROR: checkpoint or archive file is tracked" >&2
             exit 1
           fi
-          # The only tracked raster image is the site's social card.
-          if git ls-files '*.png' | grep -Ev '^site/public/og\.png$'; then
+          # Only intentional site branding/social images may be tracked as raster images.
+          if git ls-files '*.png' '*.jpg' '*.jpeg' | grep -Ev '^site/public/(og\.png|apple-touch-icon\.png|branding/cover\.jpeg)$'; then
             echo "ERROR: unexpected raster image is tracked" >&2
             exit 1
           fi
