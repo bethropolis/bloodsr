@@ -49,6 +49,11 @@ jobs:
           sh install.sh --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Install native build tools and a software Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld libvulkan1 mesa-vulkan-drivers
+
       - name: Ensure wasm-ld is available
         run: |
           set -euo pipefail
@@ -61,7 +66,7 @@ jobs:
           test -n "$LD"
           echo "BLOOD_WASM_LD=$LD" >> "$GITHUB_ENV"
 
-      - name: Build Web SDK, site, and native C ABI artifacts
+      - name: Build Web SDK, site, and native CLI/C ABI artifacts
         run: |
           set -euo pipefail
           export PATH="$HOME/.blood/bin:$PATH"
@@ -70,9 +75,11 @@ jobs:
           mkdir -p target
           blood build bsr_cabi --emit cdylib --release -o target/libbloodsr.so
           blood build bsr_convert.main.main --release -o target/bsr_convert
-          strip --strip-all target/libbloodsr.so target/bsr_convert || true
+          blood build bloodsr_cli.main --release -o target/bloodsr_cli
+          strip --strip-all target/libbloodsr.so target/bsr_convert target/bloodsr_cli || true
           test -f target/libbloodsr.so
           test -f target/bsr_convert
+          test -f target/bloodsr_cli
           test -f site/dist/index.html
 
       - name: Package release archives
@@ -92,6 +99,15 @@ jobs:
           cp target/libbloodsr.so target/bsr_convert "$STAGE/"
           tar -czf "target/bloodsr-c-abi-${TAG}.tar.gz" -C "$STAGE" .
 
+          # CLI installer archive (linux-x86_64): binaries at archive root
+          CLI_STAGE="target/bloodsr-cli"
+          rm -rf "$CLI_STAGE"
+          mkdir -p "$CLI_STAGE"
+          cp target/bsr_convert target/bloodsr_cli "$CLI_STAGE/"
+          chmod 755 "$CLI_STAGE/bsr_convert" "$CLI_STAGE/bloodsr_cli"
+          tar -czf "target/bloodsr-cli-${TAG}-linux-x86_64.tar.gz" \
+            -C "$CLI_STAGE" bsr_convert bloodsr_cli
+
           # Static site bundle
           tar -czf "target/bloodsr-site-${TAG}.tar.gz" -C site/dist .
 
@@ -99,6 +115,7 @@ jobs:
           (cd target && sha256sum \
             "bloodsr-web-sdk-${TAG}.tar.gz" \
             "bloodsr-c-abi-${TAG}.tar.gz" \
+            "bloodsr-cli-${TAG}-linux-x86_64.tar.gz" \
             "bloodsr-site-${TAG}.tar.gz" > SHA256SUMS.txt)
           cat target/SHA256SUMS.txt
 
@@ -114,5 +131,69 @@ jobs:
           files: |
             target/bloodsr-web-sdk-${{ env.TAG }}.tar.gz
             target/bloodsr-c-abi-${{ env.TAG }}.tar.gz
+            target/bloodsr-cli-${{ env.TAG }}-linux-x86_64.tar.gz
             target/bloodsr-site-${{ env.TAG }}.tar.gz
             target/SHA256SUMS.txt
+
+  publish-npm:
+    if: vars.ENABLE_NPM_PUBLISH == 'true'
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure npm >= 11.5.1 for Trusted Publishing (OIDC)
+        run: |
+          set -euo pipefail
+          echo "npm before: $(npm --version)"
+          npm install -g npm@latest
+          echo "npm after: $(npm --version)"
+          node -e 'const { execSync } = require("node:child_process"); const v = execSync("npm --version", { encoding: "utf8" }).trim(); const [maj, min, pat] = v.split(".").map(Number); if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) { console.error("npm >= 11.5.1 required for OIDC Trusted Publishing, got " + v); process.exit(1); } console.log("npm " + v + " supports Trusted Publishing");'
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install Blood compiler
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure wasm-ld is available
+        run: |
+          set -euo pipefail
+          LD="$(command -v wasm-ld || find "$HOME/.rustup" /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$LD" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+            LD="$(command -v wasm-ld || find /usr -name 'wasm-ld*' -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          test -n "$LD"
+          echo "BLOOD_WASM_LD=$LD" >> "$GITHUB_ENV"
+
+      - name: Build Web SDK and emit TypeScript declarations
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          ./scripts/build_web.sh
+          cd sdk/web
+          bun install
+          bun run types
+
+      - name: Run Web SDK smoke tests
+        run: |
+          set -euo pipefail
+          bun sdk/web/test/bsr_format_roundtrip.mjs
+          bun sdk/web/test/smoke_cpu.mjs
+          bun sdk/web/test/smoke_worker.mjs
+          bun sdk/web/test/smoke_canary.mjs
+
+      - name: Publish @bloodsr/web with npm provenance
+        working-directory: sdk/web
+        run: npm publish --provenance --access public
