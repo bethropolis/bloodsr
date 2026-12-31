@@ -1,6 +1,6 @@
 {
   "name": "@bloodsr/web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tiny WebGPU/WebWorker 2x super-resolution runtime for .bsr models, with automatic FP32 and CPU-WASM fallback.",
   "type": "module",
   "license": "MIT",
