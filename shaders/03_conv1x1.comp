@@ -7,13 +7,32 @@
 // Dispatch: ceil(W / 16), ceil(H / 8), OUT_C4
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
+// A workgroup is wholly within one oc4 slice, so stage its small weight matrix once
+// and let every thread read the broadcast values from shared memory.
+shared vec4 s_w[32u * 4u];
+
 void main() {
     uint x   = gl_GlobalInvocationID.x;
     uint y   = gl_GlobalInvocationID.y;
     uint oc4 = gl_GlobalInvocationID.z;
-    if (x >= pc.width || y >= pc.height || oc4 >= OUT_C4) return;
+    uint out_c4 = OUT_C4;
+    uint lid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
 
-    BufF16Vec4 src0 = BufF16Vec4(pc.src0_ptr);
+    if (IN_C4 <= 32u) {
+        if (oc4 < out_c4 && pc.weight_ptr != 0ul) {
+            uint64_t wbase = pc.weight_ptr + uint64_t(oc4) * uint64_t(IN_C4) * 32ul;
+            BufF16Vec4RO wsrc = BufF16Vec4RO(wbase);
+            uint count = IN_C4 * 4u;
+            for (uint e = lid; e < count; e += 128u) {
+                s_w[e] = vec4(wsrc.v[e]);
+            }
+        }
+        barrier();
+    }
+
+    if (x >= pc.width || y >= pc.height || oc4 >= out_c4) return;
+
+    BufF16Vec4RO src0 = BufF16Vec4RO(pc.src0_ptr);
     BufF16Vec4 dst  = BufF16Vec4(pc.dst_ptr);
 
     uint in_base = (y * pc.width + x) * IN_C4;
@@ -24,30 +43,41 @@ void main() {
         acc = vec4(dst.v[out_idx]);
     }
     if (pc.bias_ptr != 0ul) {
-        BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+        BufF32Vec4RO bias_buf = BufF32Vec4RO(pc.bias_ptr);
         acc += bias_buf.v[oc4];
     }
 
-    uint64_t w_base = pc.weight_ptr + uint64_t(oc4) * uint64_t(IN_C4) * 32ul;
-
-    for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
-        vec4 pin = vec4(src0.v[in_base + ic4]);
-        BufWeightF16Mat4 wblk = BufWeightF16Mat4(w_base + uint64_t(ic4) * 32ul);
-        acc = fma(vec4(pin.x), vec4(wblk.row[0]), acc);
-        acc = fma(vec4(pin.y), vec4(wblk.row[1]), acc);
-        acc = fma(vec4(pin.z), vec4(wblk.row[2]), acc);
-        acc = fma(vec4(pin.w), vec4(wblk.row[3]), acc);
+    if (IN_C4 <= 32u) {
+        for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+            vec4 pin = vec4(src0.v[in_base + ic4]);
+            uint wb = ic4 * 4u;
+            acc = fma(vec4(pin.x), s_w[wb + 0u], acc);
+            acc = fma(vec4(pin.y), s_w[wb + 1u], acc);
+            acc = fma(vec4(pin.z), s_w[wb + 2u], acc);
+            acc = fma(vec4(pin.w), s_w[wb + 3u], acc);
+        }
+    } else {
+        uint64_t w_base = pc.weight_ptr + uint64_t(oc4) * uint64_t(IN_C4) * 32ul;
+        BufF16Vec4RO wsrc = BufF16Vec4RO(w_base);
+        for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+            vec4 pin = vec4(src0.v[in_base + ic4]);
+            uint wb = ic4 * 4u;
+            acc = fma(vec4(pin.x), vec4(wsrc.v[wb + 0u]), acc);
+            acc = fma(vec4(pin.y), vec4(wsrc.v[wb + 1u]), acc);
+            acc = fma(vec4(pin.z), vec4(wsrc.v[wb + 2u]), acc);
+            acc = fma(vec4(pin.w), vec4(wsrc.v[wb + 3u]), acc);
+        }
     }
 
     acc = apply_activation(acc, oc4);
     if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
-        BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
         vec4 skip = vec4(src1.v[out_idx]);
         float alpha = uintBitsToFloat(ALPHA_BITS);
         vec4 sim_att = (vec4(1.0) / (vec4(1.0) + exp(-acc))) + vec4(alpha);
         acc = (acc + skip) * sim_att;
     } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
-        BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
         acc = acc + vec4(src1.v[out_idx]);
     }
     dst.v[out_idx] = f16vec4(acc);

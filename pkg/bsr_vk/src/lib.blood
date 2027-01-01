@@ -1,0 +1,663 @@
+namespace bsr_vk
+
+// ============================================================================
+// Public Vulkan HAL facade.
+//
+// Downstream packages depend on the abstract `VkSys` service (and the pure
+// value helpers below). Roots wire the concrete `NativeVk` layer together with
+// `std.Unsafe` and `Platform`; raw FFI/pointers never leak through VkSys.
+// ============================================================================
+
+pub service VkSys {
+    fn create(enable_validation: bool) -> Option<(Context, DeviceCaps)>
+    fn destroy(ctx: Context)
+    fn last_error() -> i32
+    fn device_name(ctx: Context, mut out: [u8]) -> u32
+    fn has_timestamps(ctx: Context) -> bool
+    fn external_mem_alignment(ctx: Context) -> u32
+    fn coop_tile_count(ctx: Context) -> u32
+    fn coop_tile(ctx: Context, index: u32) -> Option<CoopTile>
+
+    fn buffer_create(ctx: Context, byte_size: u64, host_visible: bool) -> Option<Buffer>
+    fn buffer_create_import(ctx: Context, data: [u8]) -> Option<Buffer>
+    fn buffer_import_file(ctx: Context, path: [u8], offset: u64, len: u64) -> Option<Buffer>
+    fn buffer_destroy(ctx: Context, buf: Buffer)
+    fn buffer_is_mmap(buf: Buffer) -> bool
+    fn buffer_bda(buf: Buffer) -> u64
+    fn buffer_map_ptr(buf: Buffer) -> u64
+    fn buffer_size(buf: Buffer) -> u64
+    fn buffer_write(ctx: Context, buf: Buffer, offset: u64, data: [u8]) -> i32
+    fn buffer_read(ctx: Context, buf: Buffer, offset: u64, mut data: [u8]) -> i32
+    fn buffer_flush(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32
+    fn buffer_invalidate(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32
+
+    fn pipeline_cache_load(ctx: Context, data: [u8]) -> i32
+    fn pipeline_cache_save(ctx: Context, mut out_data: [u8], mut size: u32) -> i32
+    fn pipeline_create(ctx: Context, spirv_words: [u32], spec: SpecConstants) -> Option<Pipeline>
+    fn pipeline_destroy(ctx: Context, pipe: Pipeline)
+
+    fn execute_schedule(ctx: Context, ops: [DispatchOp]) -> (i32, u64)
+    fn execute_schedule_profile(ctx: Context, ops: [DispatchOp], mut out_op_ns: [u64]) -> (i32, u64)
+
+    fn cmd_slot_count() -> u32
+    fn cmd_begin(ctx: Context, slot: u32) -> i32
+    fn cmd_end(ctx: Context, slot: u32) -> i32
+    fn cmd_bind_pipeline(ctx: Context, slot: u32, pipe: Pipeline) -> i32
+    fn cmd_push_constants(ctx: Context, slot: u32, offset: u32, data: [u8]) -> i32
+    fn cmd_dispatch(ctx: Context, slot: u32, gx: u32, gy: u32, gz: u32) -> i32
+    fn cmd_barrier(ctx: Context, slot: u32, src_stage: u64, src_access: u64,
+                   dst_stage: u64, dst_access: u64) -> i32
+    fn cmd_fill_buffer(ctx: Context, slot: u32, view: BufferView, data: u32) -> i32
+    fn cmd_copy_buffer(ctx: Context, slot: u32, dst: BufferView, src: BufferView, size: u64) -> i32
+    fn cmd_submit(ctx: Context, slot: u32, wait: bool) -> i32
+    fn cmd_wait(ctx: Context, slot: u32, timeout_ns: u64) -> i32
+
+    fn smoke_test(ctx: Context) -> (i32, u32)
+
+    // Tiny native glue / telemetry / diagnostics.
+    fn peak_rss_kb() -> u64
+    fn self_binary_size() -> u64
+    fn write_file_raw(path: [u8], data: [u8]) -> i32
+    fn android_write_report(data: [u8])
+    fn error_clear()
+    fn error_set(msg: [u8])
+    fn error_ptr() -> u64
+    fn progress_call(fp: u64, stage: u32, done: u32, total: u32,
+                     tile_index: u32, op_index: u32, op_total: u32, user: u64)
+
+    fn mem_read(src: u64, mut dst: [u8]) -> bool
+    fn mem_write(dst: u64, data: [u8]) -> bool
+    fn mem_read_u32(src: u64) -> u32
+    fn mem_read_i32(src: u64) -> i32
+    fn mem_read_u64(src: u64) -> u64
+    fn mem_write_u8(dst: u64, v: u8) -> bool
+    fn mem_write_u32(dst: u64, v: u32) -> bool
+    fn mem_write_i32(dst: u64, v: i32) -> bool
+    fn mem_write_u64(dst: u64, v: u64) -> bool
+    fn cstr_len_ptr(src: u64, max_len: u64) -> u64
+    fn file_read_all(path: [u8]) -> Option<Vec<u8>>
+}
+
+pub layer NativeVk: VkSys needs { std.Unsafe, Platform } {
+    fn create(enable_validation: bool) -> Option<(Context, DeviceCaps)> {
+        device_create_raw(enable_validation)
+    }
+    fn destroy(ctx: Context) {
+        device_destroy_raw(ctx)
+    }
+    fn last_error() -> i32 {
+        last_error_service()
+    }
+    fn device_name(ctx: Context, mut out: [u8]) -> u32 {
+        device_name_raw(ctx, mut out)
+    }
+    fn has_timestamps(ctx: Context) -> bool {
+        has_timestamps_raw(ctx)
+    }
+    fn external_mem_alignment(ctx: Context) -> u32 {
+        external_mem_alignment_raw(ctx)
+    }
+    fn coop_tile_count(ctx: Context) -> u32 {
+        coop_tile_count_raw(ctx)
+    }
+    fn coop_tile(ctx: Context, index: u32) -> Option<CoopTile> {
+        coop_tile_raw(ctx, index)
+    }
+    fn buffer_create(ctx: Context, byte_size: u64, host_visible: bool) -> Option<Buffer> {
+        buffer_create_raw(ctx, byte_size, host_visible)
+    }
+    fn buffer_create_import(ctx: Context, data: [u8]) -> Option<Buffer> {
+        buffer_create_import_raw(ctx, data)
+    }
+    fn buffer_import_file(ctx: Context, path: [u8], offset: u64, len: u64) -> Option<Buffer> {
+        buffer_import_file_raw(ctx, path, offset, len)
+    }
+    fn buffer_destroy(ctx: Context, buf: Buffer) {
+        buffer_destroy_raw(ctx, buf)
+    }
+    fn buffer_is_mmap(buf: Buffer) -> bool {
+        buffer_is_mmap_raw(buf)
+    }
+    fn buffer_bda(buf: Buffer) -> u64 {
+        buffer_bda_raw(buf)
+    }
+    fn buffer_map_ptr(buf: Buffer) -> u64 {
+        buffer_map_ptr_raw(buf)
+    }
+    fn buffer_size(buf: Buffer) -> u64 {
+        buffer_size_raw(buf)
+    }
+    fn buffer_write(ctx: Context, buf: Buffer, offset: u64, data: [u8]) -> i32 {
+        buffer_write_raw(ctx, buf, offset, data)
+    }
+    fn buffer_read(ctx: Context, buf: Buffer, offset: u64, mut data: [u8]) -> i32 {
+        buffer_read_raw(ctx, buf, offset, mut data)
+    }
+    fn buffer_flush(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32 {
+        buffer_flush_raw(ctx, buf, offset, size)
+    }
+    fn buffer_invalidate(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32 {
+        buffer_invalidate_raw(ctx, buf, offset, size)
+    }
+    fn pipeline_cache_load(ctx: Context, data: [u8]) -> i32 {
+        pipeline_cache_load_raw(ctx, data)
+    }
+    fn pipeline_cache_save(ctx: Context, mut out_data: [u8], mut size: u32) -> i32 {
+        pipeline_cache_save_raw(ctx, mut out_data, mut size)
+    }
+    fn pipeline_create(ctx: Context, spirv_words: [u32], spec: SpecConstants) -> Option<Pipeline> {
+        pipeline_create_raw(ctx, spirv_words, spec)
+    }
+    fn pipeline_destroy(ctx: Context, pipe: Pipeline) {
+        pipeline_destroy_raw(ctx, pipe)
+    }
+    fn execute_schedule(ctx: Context, ops: [DispatchOp]) -> (i32, u64) {
+        execute_schedule_raw(ctx, ops)
+    }
+    fn execute_schedule_profile(ctx: Context, ops: [DispatchOp], mut out_op_ns: [u64]) -> (i32, u64) {
+        execute_schedule_profile_raw(ctx, ops, mut out_op_ns)
+    }
+    fn cmd_slot_count() -> u32 {
+        cmd_slot_count_raw()
+    }
+    fn cmd_begin(ctx: Context, slot: u32) -> i32 {
+        cmd_begin_raw(ctx, slot)
+    }
+    fn cmd_end(ctx: Context, slot: u32) -> i32 {
+        cmd_end_raw(ctx, slot)
+    }
+    fn cmd_bind_pipeline(ctx: Context, slot: u32, pipe: Pipeline) -> i32 {
+        cmd_bind_pipeline_raw(ctx, slot, pipe)
+    }
+    fn cmd_push_constants(ctx: Context, slot: u32, offset: u32, data: [u8]) -> i32 {
+        cmd_push_constants_raw(ctx, slot, offset, data)
+    }
+    fn cmd_dispatch(ctx: Context, slot: u32, gx: u32, gy: u32, gz: u32) -> i32 {
+        cmd_dispatch_raw(ctx, slot, gx, gy, gz)
+    }
+    fn cmd_barrier(ctx: Context, slot: u32, src_stage: u64, src_access: u64,
+                   dst_stage: u64, dst_access: u64) -> i32 {
+        cmd_barrier_raw(ctx, slot, src_stage, src_access, dst_stage, dst_access)
+    }
+    fn cmd_fill_buffer(ctx: Context, slot: u32, view: BufferView, data: u32) -> i32 {
+        cmd_fill_buffer_raw(ctx, slot, view, data)
+    }
+    fn cmd_copy_buffer(ctx: Context, slot: u32, dst: BufferView, src: BufferView, size: u64) -> i32 {
+        cmd_copy_buffer_raw(ctx, slot, dst, src, size)
+    }
+    fn cmd_submit(ctx: Context, slot: u32, wait: bool) -> i32 {
+        cmd_submit_raw(ctx, slot, wait)
+    }
+    fn cmd_wait(ctx: Context, slot: u32, timeout_ns: u64) -> i32 {
+        cmd_wait_raw(ctx, slot, timeout_ns)
+    }
+    fn smoke_test(ctx: Context) -> (i32, u32) {
+        smoke_test_raw(ctx)
+    }
+    fn peak_rss_kb() -> u64 {
+        Platform.glue_peak_rss_kb()
+    }
+    fn self_binary_size() -> u64 {
+        Platform.glue_self_binary_size()
+    }
+    fn write_file_raw(path: [u8], data: [u8]) -> i32 {
+        Platform.glue_write_file_raw(path, path.len(), data, data.len())
+    }
+    fn android_write_report(data: [u8]) {
+        Platform.glue_android_report(data, data.len())
+    }
+    fn error_clear() {
+        Platform.glue_clear_error()
+    }
+    fn error_set(msg: [u8]) {
+        Platform.glue_set_error(msg, msg.len())
+    }
+    fn error_ptr() -> u64 {
+        Platform.glue_error_ptr()
+    }
+    fn progress_call(fp: u64, stage: u32, done: u32, total: u32,
+                     tile_index: u32, op_index: u32, op_total: u32, user: u64) {
+        Platform.glue_call_progress(fp, stage, done, total, tile_index, op_index, op_total, user)
+    }
+    fn mem_read(src: u64, mut dst: [u8]) -> bool {
+        if src == 0u64 { return false }
+        if dst.len() > 0u64 {
+            let _ = Platform.memcpy_to(mut dst, src, dst.len())
+        }
+        true
+    }
+    fn mem_write(dst: u64, data: [u8]) -> bool {
+        if dst == 0u64 { return false }
+        if data.len() > 0u64 {
+            let _ = Platform.memcpy_from(dst, data, data.len())
+        }
+        true
+    }
+    fn mem_read_u32(src: u64) -> u32 {
+        if src == 0u64 { return 0u32 }
+        read_u32(src)
+    }
+    fn mem_read_i32(src: u64) -> i32 {
+        if src == 0u64 { return 0i32 }
+        read_i32(src)
+    }
+    fn mem_read_u64(src: u64) -> u64 {
+        if src == 0u64 { return 0u64 }
+        read_u64(src)
+    }
+    fn mem_write_u8(dst: u64, v: u8) -> bool {
+        if dst == 0u64 { return false }
+        write_u8(dst, v)
+        true
+    }
+    fn mem_write_u32(dst: u64, v: u32) -> bool {
+        if dst == 0u64 { return false }
+        write_u32(dst, v)
+        true
+    }
+    fn mem_write_i32(dst: u64, v: i32) -> bool {
+        if dst == 0u64 { return false }
+        write_i32(dst, v)
+        true
+    }
+    fn mem_write_u64(dst: u64, v: u64) -> bool {
+        if dst == 0u64 { return false }
+        write_u64(dst, v)
+        true
+    }
+    fn cstr_len_ptr(src: u64, max_len: u64) -> u64 {
+        if src == 0u64 { return 0u64 }
+        cstr_len(src, max_len)
+    }
+    fn file_read_all(path: [u8]) -> Option<Vec<u8>> {
+        file_read_all_raw(path)
+    }
+}
+
+// ---- Public wrappers (callers need `needs { bsr_vk.VkSys }`) ----------------
+
+pub fn create(enable_validation: bool) -> Option<(Context, DeviceCaps)> needs { VkSys } {
+    VkSys.create(enable_validation)
+}
+
+pub fn destroy(ctx: Context) needs { VkSys } {
+    VkSys.destroy(ctx)
+}
+
+pub fn last_error() -> i32 needs { VkSys } {
+    VkSys.last_error()
+}
+
+pub fn device_name(ctx: Context, mut out: [u8]) -> u32 needs { VkSys } {
+    VkSys.device_name(ctx, mut out)
+}
+
+pub fn has_timestamps(ctx: Context) -> bool needs { VkSys } {
+    VkSys.has_timestamps(ctx)
+}
+
+pub fn external_mem_alignment(ctx: Context) -> u32 needs { VkSys } {
+    VkSys.external_mem_alignment(ctx)
+}
+
+pub fn coop_tile_count(ctx: Context) -> u32 needs { VkSys } {
+    VkSys.coop_tile_count(ctx)
+}
+
+pub fn coop_tile(ctx: Context, index: u32) -> Option<CoopTile> needs { VkSys } {
+    VkSys.coop_tile(ctx, index)
+}
+
+pub fn buffer_create(ctx: Context, byte_size: u64, host_visible: bool) -> Option<Buffer> needs { VkSys } {
+    VkSys.buffer_create(ctx, byte_size, host_visible)
+}
+
+pub fn buffer_create_import(ctx: Context, data: [u8]) -> Option<Buffer> needs { VkSys } {
+    VkSys.buffer_create_import(ctx, data)
+}
+
+pub fn buffer_import_file(ctx: Context, path: [u8], offset: u64, len: u64) -> Option<Buffer> needs { VkSys } {
+    VkSys.buffer_import_file(ctx, path, offset, len)
+}
+
+pub fn buffer_destroy(ctx: Context, buf: Buffer) needs { VkSys } {
+    VkSys.buffer_destroy(ctx, buf)
+}
+
+pub fn buffer_is_mmap(buf: Buffer) -> bool needs { VkSys } {
+    VkSys.buffer_is_mmap(buf)
+}
+
+pub fn buffer_bda(buf: Buffer) -> u64 needs { VkSys } {
+    VkSys.buffer_bda(buf)
+}
+
+pub fn buffer_map_ptr(buf: Buffer) -> u64 needs { VkSys } {
+    VkSys.buffer_map_ptr(buf)
+}
+
+pub fn buffer_size(buf: Buffer) -> u64 needs { VkSys } {
+    VkSys.buffer_size(buf)
+}
+
+pub fn buffer_write(ctx: Context, buf: Buffer, offset: u64, data: [u8]) -> i32 needs { VkSys } {
+    VkSys.buffer_write(ctx, buf, offset, data)
+}
+
+pub fn buffer_read(ctx: Context, buf: Buffer, offset: u64, mut data: [u8]) -> i32 needs { VkSys } {
+    VkSys.buffer_read(ctx, buf, offset, mut data)
+}
+
+pub fn buffer_flush(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32 needs { VkSys } {
+    VkSys.buffer_flush(ctx, buf, offset, size)
+}
+
+pub fn buffer_invalidate(ctx: Context, buf: Buffer, offset: u64, size: u64) -> i32 needs { VkSys } {
+    VkSys.buffer_invalidate(ctx, buf, offset, size)
+}
+
+pub fn pipeline_cache_load(ctx: Context, data: [u8]) -> i32 needs { VkSys } {
+    VkSys.pipeline_cache_load(ctx, data)
+}
+
+pub fn pipeline_cache_save(ctx: Context, mut out_data: [u8], mut size: u32) -> i32 needs { VkSys } {
+    VkSys.pipeline_cache_save(ctx, mut out_data, mut size)
+}
+
+pub fn pipeline_create(ctx: Context, spirv_words: [u32], spec: SpecConstants) -> Option<Pipeline> needs { VkSys } {
+    VkSys.pipeline_create(ctx, spirv_words, spec)
+}
+
+pub fn pipeline_destroy(ctx: Context, pipe: Pipeline) needs { VkSys } {
+    VkSys.pipeline_destroy(ctx, pipe)
+}
+
+pub fn execute_schedule(ctx: Context, ops: [DispatchOp]) -> (i32, u64) needs { VkSys } {
+    VkSys.execute_schedule(ctx, ops)
+}
+
+pub fn execute_schedule_profile(ctx: Context, ops: [DispatchOp], mut out_op_ns: [u64]) -> (i32, u64) needs { VkSys } {
+    VkSys.execute_schedule_profile(ctx, ops, mut out_op_ns)
+}
+
+pub fn cmd_slot_count() -> u32 needs { VkSys } {
+    VkSys.cmd_slot_count()
+}
+
+pub fn cmd_begin(ctx: Context, slot: u32) -> i32 needs { VkSys } {
+    VkSys.cmd_begin(ctx, slot)
+}
+
+pub fn cmd_end(ctx: Context, slot: u32) -> i32 needs { VkSys } {
+    VkSys.cmd_end(ctx, slot)
+}
+
+pub fn cmd_bind_pipeline(ctx: Context, slot: u32, pipe: Pipeline) -> i32 needs { VkSys } {
+    VkSys.cmd_bind_pipeline(ctx, slot, pipe)
+}
+
+pub fn cmd_push_constants(ctx: Context, slot: u32, offset: u32, data: [u8]) -> i32 needs { VkSys } {
+    VkSys.cmd_push_constants(ctx, slot, offset, data)
+}
+
+pub fn cmd_dispatch(ctx: Context, slot: u32, gx: u32, gy: u32, gz: u32) -> i32 needs { VkSys } {
+    VkSys.cmd_dispatch(ctx, slot, gx, gy, gz)
+}
+
+pub fn cmd_barrier(ctx: Context, slot: u32, src_stage: u64, src_access: u64,
+                   dst_stage: u64, dst_access: u64) -> i32 needs { VkSys } {
+    VkSys.cmd_barrier(ctx, slot, src_stage, src_access, dst_stage, dst_access)
+}
+
+pub fn cmd_fill_buffer(ctx: Context, slot: u32, view: BufferView, data: u32) -> i32 needs { VkSys } {
+    VkSys.cmd_fill_buffer(ctx, slot, view, data)
+}
+
+pub fn cmd_copy_buffer(ctx: Context, slot: u32, dst: BufferView, src: BufferView, size: u64) -> i32 needs { VkSys } {
+    VkSys.cmd_copy_buffer(ctx, slot, dst, src, size)
+}
+
+pub fn cmd_submit(ctx: Context, slot: u32, wait: bool) -> i32 needs { VkSys } {
+    VkSys.cmd_submit(ctx, slot, wait)
+}
+
+pub fn cmd_wait(ctx: Context, slot: u32, timeout_ns: u64) -> i32 needs { VkSys } {
+    VkSys.cmd_wait(ctx, slot, timeout_ns)
+}
+
+pub fn smoke_test(ctx: Context) -> (i32, u32) needs { VkSys } {
+    VkSys.smoke_test(ctx)
+}
+
+pub fn peak_rss_kb() -> u64 needs { VkSys } {
+    VkSys.peak_rss_kb()
+}
+
+pub fn self_binary_size() -> u64 needs { VkSys } {
+    VkSys.self_binary_size()
+}
+
+pub fn write_file_raw(path: [u8], data: [u8]) -> i32 needs { VkSys } {
+    VkSys.write_file_raw(path, data)
+}
+
+pub fn android_write_report(data: [u8]) needs { VkSys } {
+    VkSys.android_write_report(data)
+}
+
+pub fn error_clear() needs { VkSys } {
+    VkSys.error_clear()
+}
+
+pub fn error_set(msg: [u8]) needs { VkSys } {
+    VkSys.error_set(msg)
+}
+
+pub fn error_ptr() -> u64 needs { VkSys } {
+    VkSys.error_ptr()
+}
+
+pub fn progress_call(fp: u64, stage: u32, done: u32, total: u32,
+                     tile_index: u32, op_index: u32, op_total: u32, user: u64) needs { VkSys } {
+    VkSys.progress_call(fp, stage, done, total, tile_index, op_index, op_total, user)
+}
+
+pub fn mem_read(src: u64, mut dst: [u8]) -> bool needs { VkSys } {
+    VkSys.mem_read(src, mut dst)
+}
+
+pub fn mem_write(dst: u64, data: [u8]) -> bool needs { VkSys } {
+    VkSys.mem_write(dst, data)
+}
+
+pub fn mem_read_u32(src: u64) -> u32 needs { VkSys } {
+    VkSys.mem_read_u32(src)
+}
+
+pub fn mem_read_i32(src: u64) -> i32 needs { VkSys } {
+    VkSys.mem_read_i32(src)
+}
+
+pub fn mem_read_u64(src: u64) -> u64 needs { VkSys } {
+    VkSys.mem_read_u64(src)
+}
+
+pub fn mem_write_u8(dst: u64, v: u8) -> bool needs { VkSys } {
+    VkSys.mem_write_u8(dst, v)
+}
+
+pub fn mem_write_u32(dst: u64, v: u32) -> bool needs { VkSys } {
+    VkSys.mem_write_u32(dst, v)
+}
+
+pub fn mem_write_i32(dst: u64, v: i32) -> bool needs { VkSys } {
+    VkSys.mem_write_i32(dst, v)
+}
+
+pub fn mem_write_u64(dst: u64, v: u64) -> bool needs { VkSys } {
+    VkSys.mem_write_u64(dst, v)
+}
+
+pub fn cstr_len_ptr(src: u64, max_len: u64) -> u64 needs { VkSys } {
+    VkSys.cstr_len_ptr(src, max_len)
+}
+
+// ---- Lock-free cancellation token (kept separate from VkSys/abi structs) ----
+
+pub service CancelSys {
+    fn create() -> u64
+    fn cancel(token: u64)
+    fn is_cancelled(token: u64) -> bool
+    fn reset(token: u64)
+    fn destroy(token: u64)
+}
+
+pub layer NativeCancel: CancelSys needs { Platform } {
+    fn create() -> u64 {
+        Platform.glue_cancel_create()
+    }
+    fn cancel(token: u64) {
+        Platform.glue_cancel_cancel(token)
+    }
+    fn is_cancelled(token: u64) -> bool {
+        Platform.glue_cancel_is_cancelled(token) != 0i32
+    }
+    fn reset(token: u64) {
+        Platform.glue_cancel_reset(token)
+    }
+    fn destroy(token: u64) {
+        Platform.glue_cancel_destroy(token)
+    }
+}
+
+pub fn cancel_token_create() -> u64 needs { CancelSys } {
+    CancelSys.create()
+}
+
+pub fn cancel_token_cancel(token: u64) needs { CancelSys } {
+    CancelSys.cancel(token)
+}
+
+pub fn cancel_token_is_cancelled(token: u64) -> bool needs { CancelSys } {
+    CancelSys.is_cancelled(token)
+}
+
+pub fn cancel_token_reset(token: u64) needs { CancelSys } {
+    CancelSys.reset(token)
+}
+
+pub fn cancel_token_destroy(token: u64) needs { CancelSys } {
+    CancelSys.destroy(token)
+}
+
+pub fn file_read_all(path: [u8]) -> Option<Vec<u8>> needs { VkSys } {
+    VkSys.file_read_all(path)
+}
+
+// ---- Buffer views, arena sub-allocation, and convenience helpers -----------
+
+pub fn buffer_view(buf: Buffer, offset: u64, size: u64) -> Option<BufferView> needs { VkSys } {
+    if buf.raw() == 0u64 { return Option.None }
+    let total = VkSys.buffer_size(buf)
+    if total == 0u64 || offset > total || size > total - offset { return Option.None }
+    let base = VkSys.buffer_bda(buf)
+    let bda = if base == 0u64 { 0u64 } else { base + offset }
+    Option.Some(BufferView {
+        buffer: buf,
+        byte_offset: offset,
+        byte_size: size,
+        bda: bda,
+    })
+}
+
+pub fn view_write(ctx: Context, view: BufferView, offset: u64, data: [u8]) -> i32 needs { VkSys } {
+    if offset > view.byte_size || data.len() > view.byte_size - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_write(ctx, view.buffer, view.byte_offset + offset, data)
+}
+
+pub fn view_read(ctx: Context, view: BufferView, offset: u64, mut data: [u8]) -> i32 needs { VkSys } {
+    if offset > view.byte_size || data.len() > view.byte_size - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_read(ctx, view.buffer, view.byte_offset + offset, mut data)
+}
+
+pub fn view_flush(ctx: Context, view: BufferView, offset: u64, size: u64) -> i32 needs { VkSys } {
+    if offset > view.byte_size || size > view.byte_size - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_flush(ctx, view.buffer, view.byte_offset + offset, size)
+}
+
+pub fn view_invalidate(ctx: Context, view: BufferView, offset: u64, size: u64) -> i32 needs { VkSys } {
+    if offset > view.byte_size || size > view.byte_size - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_invalidate(ctx, view.buffer, view.byte_offset + offset, size)
+}
+
+pub fn arena_create(ctx: Context, capacity: u64, align: u64, host_visible: bool) -> Option<Arena> needs { VkSys } {
+    if capacity == 0u64 { return Option.None }
+    let a = if align == 0u64 { 1u64 } else { align }
+    let buf_opt = VkSys.buffer_create(ctx, capacity, host_visible)
+    match buf_opt {
+        .Some(buf) => Option.Some(Arena {
+            buffer: buf,
+            capacity: capacity,
+            cursor: 0u64,
+            default_align: a,
+            host_visible: host_visible,
+        }),
+        .None => Option.None,
+    }
+}
+
+pub fn arena_alloc(mut a: Arena, size: u64, align: u64) -> Option<BufferView> needs { VkSys } {
+    if size == 0u64 { return Option.None }
+    let al = if align == 0u64 {
+        if a.default_align == 0u64 { 1u64 } else { a.default_align }
+    } else { align }
+    let rem = a.cursor % al
+    let aligned = if rem == 0u64 { a.cursor } else { a.cursor + (al - rem) }
+    if aligned < a.cursor || aligned > a.capacity || size > a.capacity - aligned {
+        return Option.None
+    }
+    let base = VkSys.buffer_bda(a.buffer)
+    let bda = if base == 0u64 { 0u64 } else { base + aligned }
+    a.cursor = aligned + size
+    Option.Some(BufferView {
+        buffer: a.buffer,
+        byte_offset: aligned,
+        byte_size: size,
+        bda: bda,
+    })
+}
+
+pub fn arena_view(a: Arena, offset: u64, size: u64) -> Option<BufferView> needs { VkSys } {
+    if offset > a.capacity || size > a.capacity - offset { return Option.None }
+    buffer_view(a.buffer, offset, size)
+}
+
+pub fn arena_reset(mut a: Arena) {
+    a.cursor = 0u64
+}
+
+pub fn arena_destroy(ctx: Context, move a: Arena) needs { VkSys } {
+    VkSys.buffer_destroy(ctx, a.buffer)
+}
+
+pub fn arena_write(ctx: Context, a: Arena, offset: u64, data: [u8]) -> i32 needs { VkSys } {
+    if offset > a.capacity || data.len() > a.capacity - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_write(ctx, a.buffer, offset, data)
+}
+
+pub fn arena_read(ctx: Context, a: Arena, offset: u64, mut data: [u8]) -> i32 needs { VkSys } {
+    if offset > a.capacity || data.len() > a.capacity - offset {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    VkSys.buffer_read(ctx, a.buffer, offset, mut data)
+}

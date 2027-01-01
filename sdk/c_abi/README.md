@@ -44,6 +44,12 @@ bsr_destroy(engine);
   length + 1 bytes. Buffer must be NUL-terminated for C string use.
 - `bsr_upscale_rgba8()` passes RGB through the selected backend (CPU, Vulkan, or AUTO) and
   applies the configured alpha policy (`BSR_ALPHA_OPAQUE` or `BSR_ALPHA_PRESERVE`) afterward.
+- `bsr_upscale_rgba8_ex()` adds per-call `tile_size_override`, a lock-free `BsrCancelToken`,
+  and a per-call progress callback override without mutating engine defaults. On
+  `BSR_ERR_CANCELLED` (`-14`), `rgba_out` is indeterminate, `BSR_PROGRESS_DONE` is not emitted,
+  `bsr_last_error()` is `"upscale cancelled"`, and the engine/model remain immediately reusable.
+  Tokens cancel safely from any thread (including a progress callback) and `reset` clears them for
+  sequential reuse; destroy a token only after no thread is inside an upscale using it.
 - A model is owned by its engine and released by `bsr_destroy()`; a model cannot be upscaled
   concurrently (second overlapping call returns `BSR_ERR_BUSY`). Engine lifecycle/load calls
   should be externally serialized.
@@ -52,7 +58,7 @@ bsr_destroy(engine);
 ## Smoke test
 
 ```bash
-cc -std=c11 -O2 -Wall -Wextra -I sdk/c_abi sdk/c_abi/smoke_test.c \
+cc -std=c11 -O2 -Wall -Wextra -pthread -I sdk/c_abi sdk/c_abi/smoke_test.c \
    -L target -lbloodsr -Wl,-rpath,$PWD/target -o target/test_cabi
 target/test_cabi  # or pass any .bsr path to override the synthetic fixture
 ```

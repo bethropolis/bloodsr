@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// .bsr v2 OP_DWCONV_PARTIAL: zero-padded depthwise k x k conv + bias + symmetric clamp
+// on channels [0, active_c), pass-through unchanged on [active_c, total_c).
+// Spec constants: IN_C4=total_c/4, OUT_C4=active_c/4, ACT_KIND=kernel_size (5/7/9),
+// ALPHA_BITS=bitcast(clamp_max f32).
+// Each workgroup computes an 8x8 patch for one 4-channel slice, staging the input
+// halo in FP32 and the 4-channel filter taps as transposed vec4s in shared memory.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared vec4 s_in[16u * 16u];   // max halo for k=9 over an 8x8 output tile
+shared vec4 s_w[81u];          // one vec4 per k*k tap (transposed)
+shared vec4 s_b;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint oc4 = gl_GlobalInvocationID.z;
+    if (oc4 >= IN_C4) return;
+
+    BufF16Vec4RO src = BufF16Vec4RO(pc.src0_ptr);
+    BufF16Vec4WO dst = BufF16Vec4WO(pc.dst_ptr);
+    uint pix = y * pc.width + x;
+    uint idx = pix * IN_C4 + oc4;
+
+    if (oc4 >= OUT_C4) {
+        if (x < pc.width && y < pc.height) {
+            dst.v[idx] = src.v[idx];
+        }
+        return;
+    }
+
+    uint k = ACT_KIND;
+    uint kk = k * k;
+    int half_k = int(k / 2u);
+    float clamp_max = uintBitsToFloat(ALPHA_BITS);
+    uint oc0 = oc4 * 4u;
+
+    BufF16 w = BufF16(pc.weight_ptr);
+    BufF16 b = BufF16(pc.bias_ptr);
+    uint wbase = oc0 * kk;
+
+    uint lid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+    for (uint e = lid; e < kk; e += 64u) {
+        s_w[e] = vec4(
+            float(w.v[wbase + e]),
+            float(w.v[wbase + kk + e]),
+            float(w.v[wbase + 2u * kk + e]),
+            float(w.v[wbase + 3u * kk + e]));
+    }
+    if (lid == 0u) {
+        s_b = vec4(
+            float(b.v[oc0]),
+            float(b.v[oc0 + 1u]),
+            float(b.v[oc0 + 2u]),
+            float(b.v[oc0 + 3u]));
+    }
+
+    uint tile_x0 = gl_WorkGroupID.x * 8u;
+    uint tile_y0 = gl_WorkGroupID.y * 8u;
+    uint halo = 8u + k - 1u;              // 12 / 14 / 16 for k=5/7/9
+    // Stage a stride-16 padded halo so thread mapping uses shifts/masks instead of
+    // an integer divide by the runtime-specialized halo width.
+    uint halo_lanes = halo * 16u;
+    for (uint e = lid; e < halo_lanes; e += 64u) {
+        uint hy = e >> 4u;
+        uint hx = e & 15u;
+        vec4 v = vec4(0.0);
+        if (hx < halo) {
+            int ix = int(tile_x0) + int(hx) - half_k;
+            int iy = int(tile_y0) + int(hy) - half_k;
+            if (ix >= 0 && ix < int(pc.width) && iy >= 0 && iy < int(pc.height)) {
+                v = vec4(src.v[(uint(iy) * pc.width + uint(ix)) * IN_C4 + oc4]);
+            }
+        }
+        s_in[hy * 16u + hx] = v;
+    }
+    barrier();
+
+    if (x >= pc.width || y >= pc.height) return;
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    vec4 acc = s_b;
+    for (uint ky = 0u; ky < k; ++ky) {
+        for (uint kx = 0u; kx < k; ++kx) {
+            vec4 xv = s_in[(ly + ky) * 16u + (lx + kx)];
+            acc = fma(xv, s_w[ky * k + kx], acc);
+        }
+    }
+    acc = clamp(acc, vec4(-clamp_max), vec4(clamp_max));
+    dst.v[idx] = f16vec4(acc);
+}

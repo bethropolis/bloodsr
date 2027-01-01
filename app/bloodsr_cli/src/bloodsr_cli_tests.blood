@@ -1,0 +1,66 @@
+namespace bloodsr_cli
+
+// Host regression test: after a warm call populates the cached dispatch schedule,
+// scratch vectors, and arena, subsequent RGBA8-into calls must not allocate.
+priv fn warmed_into_alloc_delta(
+    blob: [u8],
+    scale: u8,
+) -> Option<u64> needs { bsr_vk.VkSys } {
+    let cfg = bsr_plan.BloodsrConfig {
+        backend: .Vulkan,
+        precision: .F16,
+        tile_size: 0u32,
+    }
+    let created: Option<Option<bsr_vulkan.Engine>> = try {
+        Option.Some(bsr_vulkan.create_engine_with_config(blob, "", cfg, [])?)
+    } catch {
+        _ => Option.None
+    }
+    let .Some(made) = created else { return Option.None }
+    let .Some(eng) = made else { return Option.None }
+
+    let w = 16u32
+    let h = 16u32
+    let rgba: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 128u8)
+    let s = scale.to_u64()
+    let out_len = w.to_u64() * s * h.to_u64() * s * 4u64
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+
+    let warm_ok: bool = try {
+        let _r = bsr_vulkan.run_engine_rgba8_into(
+            mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), false, Option.None)?
+        true
+    } catch {
+        _ => false
+    }
+    if !warm_ok {
+        bsr_vulkan.destroy_engine(move eng)
+        return Option.None
+    }
+
+    let before = std.perf.heap_allocs()
+    let run_ok: bool = try {
+        let _r = bsr_vulkan.run_engine_rgba8_into(
+            mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), false, Option.None)?
+        true
+    } catch {
+        _ => false
+    }
+    let after = std.perf.heap_allocs()
+    bsr_vulkan.destroy_engine(move eng)
+    if !run_ok { return Option.None }
+    Option.Some(after - before)
+}
+
+test "warmed run_engine_rgba8_into reuses schedule and scratch without allocations" {
+    provide { std.sys.SystemFs, bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        let blob = std.sys.Fs.read("sdk/c_abi/fixtures/bloodsr-synthetic-2x.bsr")?
+        let model = bsr_format.parse_model(blob.view_of())?
+        let delta = warmed_into_alloc_delta(blob.view_of(), model.header.scale)
+        let .Some(n) = delta else {
+            assert false
+            return
+        }
+        assert n == 0u64
+    }
+}

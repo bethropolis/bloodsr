@@ -20,6 +20,7 @@ export const CANARY_WIDTH = 8;
 export const CANARY_HEIGHT = 8;
 export const CANARY_OUTPUT_WIDTH = 16;
 export const CANARY_OUTPUT_HEIGHT = 16;
+export const BSR_VERSION_2 = 2;
 export const FLAG_IN_NORM = 1;
 export const FLAG_OUT_NORM = 2;
 export const FLAG_HAS_WINOGRAD = 4;
@@ -39,6 +40,8 @@ export const OP_CONV3X3_WINOGRAD_F2X2 = 2;
 export const OP_CONV1X1 = 3;
 export const OP_CONV3X3_PIXSHUFFLE2X_OUT = 4;
 export const OP_INPUT_PREPROCESS = 5;
+export const OP_DWCONV_PARTIAL = 16;
+export const OP_SIMPLE_GATE = 17;
 export const ACT_NONE = 0;
 export const ACT_PRELU = 1;
 export const ACT_SILU = 2;
@@ -53,6 +56,8 @@ export const LAYOUT_CONV3X3_O8_HW_I4_4I8O = 2;
 export const LAYOUT_CONV1X1_O4_I4_4I4O = 3;
 export const LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O = 4;
 export const LAYOUT_TAIL_PIXSHUFFLE2X_RGBA = 5;
+export const LAYOUT_DWCONV_PARTIAL_F16 = 6;
+export const LAYOUT_VEC_F16 = 7;
 export const FEATURE_FP16_STORAGE = 1;
 export const FEATURE_FP16_ARITH = 2;
 export const FEATURE_BDA = 4;
@@ -148,7 +153,10 @@ export const OP_OFF_GROUPS = 46;
 export const OP_OFF_INPUT_FMT = 48;
 export const OP_OFF_PAD1 = 49;
 export const OP_OFF_RESIDUAL_SCALE = 52;
-export const OP_OFF_RESERVED = 56;
+export const OP_OFF_ACTIVE_C = 56;
+export const OP_OFF_TOTAL_C = 58;
+export const OP_OFF_KERNEL_SIZE = 60;
+export const OP_OFF_PAD2 = 62;
 
 export const BSR_HEADER_OFFSETS = {
   magic: 0,
@@ -238,7 +246,10 @@ export const BSR_OP_OFFSETS = {
   input_fmt: 48,
   pad1: 49,
   residual_scale: 52,
-  reserved: 56,
+  active_c: 56,
+  total_c: 58,
+  kernel_size: 60,
+  pad2: 62,
 } as const;
 
 export interface BsrHeader {
@@ -329,7 +340,10 @@ export interface OpDesc {
   input_fmt: number;
   pad1: number[];
   residual_scale: number;
-  reserved: number[];
+  active_c: number;
+  total_c: number;
+  kernel_size: number;
+  pad2: number;
 }
 
 export interface BsrFieldSpec {
@@ -426,7 +440,10 @@ export const BSR_OP_FIELDS: readonly BsrFieldSpec[] = [
   { name: 'input_fmt', type: 'u8', offset: 48 },
   { name: 'pad1', type: 'u8[3]', offset: 49 },
   { name: 'residual_scale', type: 'f32', offset: 52 },
-  { name: 'reserved', type: 'u8[8]', offset: 56 },
+  { name: 'active_c', type: 'u16', offset: 56 },
+  { name: 'total_c', type: 'u16', offset: 58 },
+  { name: 'kernel_size', type: 'u16', offset: 60 },
+  { name: 'pad2', type: 'u16', offset: 62 },
 ];
 
 type FieldType = { base: string; count: number };

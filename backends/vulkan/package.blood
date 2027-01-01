@@ -6,6 +6,6 @@ Package {
     deps: [
         Dep { name: "bsr_format" }
         Dep { name: "bsr_plan" }
-        Dep { name: "bsr_vk_ffi", allow_ffi: true }
+        Dep { name: "bsr_vk", allow_ffi: true }
     ]
 }

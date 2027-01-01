@@ -26,6 +26,7 @@ CANARY_WIDTH = 8
 CANARY_HEIGHT = 8
 CANARY_OUTPUT_WIDTH = 16
 CANARY_OUTPUT_HEIGHT = 16
+BSR_VERSION_2 = 2
 FLAG_IN_NORM = 1
 FLAG_OUT_NORM = 2
 FLAG_HAS_WINOGRAD = 4
@@ -45,6 +46,8 @@ OP_CONV3X3_WINOGRAD_F2X2 = 2
 OP_CONV1X1 = 3
 OP_CONV3X3_PIXSHUFFLE2X_OUT = 4
 OP_INPUT_PREPROCESS = 5
+OP_DWCONV_PARTIAL = 16
+OP_SIMPLE_GATE = 17
 ACT_NONE = 0
 ACT_PRELU = 1
 ACT_SILU = 2
@@ -59,6 +62,8 @@ LAYOUT_CONV3X3_O8_HW_I4_4I8O = 2
 LAYOUT_CONV1X1_O4_I4_4I4O = 3
 LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O = 4
 LAYOUT_TAIL_PIXSHUFFLE2X_RGBA = 5
+LAYOUT_DWCONV_PARTIAL_F16 = 6
+LAYOUT_VEC_F16 = 7
 FEATURE_FP16_STORAGE = 1
 FEATURE_FP16_ARITH = 2
 FEATURE_BDA = 4
@@ -154,12 +159,15 @@ OP_OFF_GROUPS = 46
 OP_OFF_INPUT_FMT = 48
 OP_OFF_PAD1 = 49
 OP_OFF_RESIDUAL_SCALE = 52
-OP_OFF_RESERVED = 56
+OP_OFF_ACTIVE_C = 56
+OP_OFF_TOTAL_C = 58
+OP_OFF_KERNEL_SIZE = 60
+OP_OFF_PAD2 = 62
 
 HEADER_OFFSETS = {'magic': 0, 'version': 4, 'flags': 6, 'arch_id': 8, 'scale': 10, 'in_channels': 11, 'out_channels': 12, 'recommended_halo_px': 13, 'tile_align_px': 14, 'pad0': 15, 'num_slots': 16, 'num_tensors': 18, 'num_ops': 20, 'num_phys_buffers': 22, 'slot_table_offset': 24, 'tensor_table_offset': 28, 'op_table_offset': 32, 'control_crc32c': 36, 'weight_slab_offset': 40, 'weight_slab_size': 48, 'weight_crc32c': 56, 'required_features': 60, 'metadata_offset': 64, 'metadata_size': 72, 'metadata_crc32c': 76, 'in_mean': 80, 'in_scale': 96, 'out_mean': 100, 'out_scale': 116, 'f16_weights_size': 120, 'f32_params_size': 124}
 SLOT_OFFSETS = {'slot_id': 0, 'channels_padded': 2, 'scale_num': 4, 'dtype': 5, 'flags': 6, 'spatial_mult': 7, 'alias_group': 8, 'first_op': 10, 'last_op': 12, 'pad': 14}
 TENSOR_OFFSETS = {'offset': 0, 'byte_size': 8, 'dtype': 12, 'layout': 13, 'rank': 14, 'pad': 15, 'dims': 16, 'aux_scale': 24, 'pad2': 28}
-OP_OFFSETS = {'opcode': 0, 'act_kind': 2, 'epilogue_flags': 3, 'in_slot0': 4, 'in_slot1': 6, 'in_slot2': 8, 'out_slot': 10, 'weight_tid': 12, 'bias_tid': 14, 'aux_param_tid': 16, 'scratch_slot': 18, 'in_c': 20, 'out_c': 22, 'in_c_pad': 24, 'out_c_pad': 26, 'barrier_wait_mask': 28, 'shader_variant_id': 32, 'wg_hint_x': 34, 'wg_hint_y': 35, 'alpha': 36, 'pad_mode': 40, 'pad0': 41, 'stride': 42, 'dilation': 44, 'groups': 46, 'input_fmt': 48, 'pad1': 49, 'residual_scale': 52, 'reserved': 56}
+OP_OFFSETS = {'opcode': 0, 'act_kind': 2, 'epilogue_flags': 3, 'in_slot0': 4, 'in_slot1': 6, 'in_slot2': 8, 'out_slot': 10, 'weight_tid': 12, 'bias_tid': 14, 'aux_param_tid': 16, 'scratch_slot': 18, 'in_c': 20, 'out_c': 22, 'in_c_pad': 24, 'out_c_pad': 26, 'barrier_wait_mask': 28, 'shader_variant_id': 32, 'wg_hint_x': 34, 'wg_hint_y': 35, 'alpha': 36, 'pad_mode': 40, 'pad0': 41, 'stride': 42, 'dilation': 44, 'groups': 46, 'input_fmt': 48, 'pad1': 49, 'residual_scale': 52, 'active_c': 56, 'total_c': 58, 'kernel_size': 60, 'pad2': 62}
 
 HEADER_FMT = '<4sHHHBBBBBBHHHHIIIIQQIIQII4ff4ffII'
 assert struct.calcsize(HEADER_FMT) == 128
@@ -173,9 +181,9 @@ TENSOR_FMT = '<QIBBBB4HfI'
 assert struct.calcsize(TENSOR_FMT) == 32
 TENSOR_FIELDS = [{'name': 'offset', 'type': 'u64', 'offset': 0}, {'name': 'byte_size', 'type': 'u32', 'offset': 8}, {'name': 'dtype', 'type': 'u8', 'offset': 12}, {'name': 'layout', 'type': 'u8', 'offset': 13}, {'name': 'rank', 'type': 'u8', 'offset': 14}, {'name': 'pad', 'type': 'u8', 'offset': 15, 'reserved': True}, {'name': 'dims', 'type': 'u16[4]', 'offset': 16}, {'name': 'aux_scale', 'type': 'f32', 'offset': 24, 'default': 1.0}, {'name': 'pad2', 'type': 'u32', 'offset': 28, 'reserved': True}]
 
-OP_FMT = '<HBBHHHHHHHHHHHHIHBBfBBHHHB3sf8s'
+OP_FMT = '<HBBHHHHHHHHHHHHIHBBfBBHHHB3sfHHHH'
 assert struct.calcsize(OP_FMT) == 64
-OP_FIELDS = [{'name': 'opcode', 'type': 'u16', 'offset': 0}, {'name': 'act_kind', 'type': 'u8', 'offset': 2}, {'name': 'epilogue_flags', 'type': 'u8', 'offset': 3}, {'name': 'in_slot0', 'type': 'u16', 'offset': 4}, {'name': 'in_slot1', 'type': 'u16', 'offset': 6}, {'name': 'in_slot2', 'type': 'u16', 'offset': 8}, {'name': 'out_slot', 'type': 'u16', 'offset': 10}, {'name': 'weight_tid', 'type': 'u16', 'offset': 12}, {'name': 'bias_tid', 'type': 'u16', 'offset': 14}, {'name': 'aux_param_tid', 'type': 'u16', 'offset': 16}, {'name': 'scratch_slot', 'type': 'u16', 'offset': 18}, {'name': 'in_c', 'type': 'u16', 'offset': 20}, {'name': 'out_c', 'type': 'u16', 'offset': 22}, {'name': 'in_c_pad', 'type': 'u16', 'offset': 24}, {'name': 'out_c_pad', 'type': 'u16', 'offset': 26}, {'name': 'barrier_wait_mask', 'type': 'u32', 'offset': 28, 'default': 0}, {'name': 'shader_variant_id', 'type': 'u16', 'offset': 32, 'default': 0}, {'name': 'wg_hint_x', 'type': 'u8', 'offset': 34, 'default': 0}, {'name': 'wg_hint_y', 'type': 'u8', 'offset': 35, 'default': 0}, {'name': 'alpha', 'type': 'f32', 'offset': 36, 'default': 0.0}, {'name': 'pad_mode', 'type': 'u8', 'offset': 40, 'default': 0}, {'name': 'pad0', 'type': 'u8', 'offset': 41, 'reserved': True}, {'name': 'stride', 'type': 'u16', 'offset': 42, 'default': 1}, {'name': 'dilation', 'type': 'u16', 'offset': 44, 'default': 1}, {'name': 'groups', 'type': 'u16', 'offset': 46, 'default': 1}, {'name': 'input_fmt', 'type': 'u8', 'offset': 48, 'default': 0}, {'name': 'pad1', 'type': 'u8[3]', 'offset': 49, 'reserved': True}, {'name': 'residual_scale', 'type': 'f32', 'offset': 52, 'default': 1.0}, {'name': 'reserved', 'type': 'u8[8]', 'offset': 56, 'reserved': True}]
+OP_FIELDS = [{'name': 'opcode', 'type': 'u16', 'offset': 0}, {'name': 'act_kind', 'type': 'u8', 'offset': 2}, {'name': 'epilogue_flags', 'type': 'u8', 'offset': 3}, {'name': 'in_slot0', 'type': 'u16', 'offset': 4}, {'name': 'in_slot1', 'type': 'u16', 'offset': 6}, {'name': 'in_slot2', 'type': 'u16', 'offset': 8}, {'name': 'out_slot', 'type': 'u16', 'offset': 10}, {'name': 'weight_tid', 'type': 'u16', 'offset': 12}, {'name': 'bias_tid', 'type': 'u16', 'offset': 14}, {'name': 'aux_param_tid', 'type': 'u16', 'offset': 16}, {'name': 'scratch_slot', 'type': 'u16', 'offset': 18}, {'name': 'in_c', 'type': 'u16', 'offset': 20}, {'name': 'out_c', 'type': 'u16', 'offset': 22}, {'name': 'in_c_pad', 'type': 'u16', 'offset': 24}, {'name': 'out_c_pad', 'type': 'u16', 'offset': 26}, {'name': 'barrier_wait_mask', 'type': 'u32', 'offset': 28, 'default': 0}, {'name': 'shader_variant_id', 'type': 'u16', 'offset': 32, 'default': 0}, {'name': 'wg_hint_x', 'type': 'u8', 'offset': 34, 'default': 0}, {'name': 'wg_hint_y', 'type': 'u8', 'offset': 35, 'default': 0}, {'name': 'alpha', 'type': 'f32', 'offset': 36, 'default': 0.0}, {'name': 'pad_mode', 'type': 'u8', 'offset': 40, 'default': 0}, {'name': 'pad0', 'type': 'u8', 'offset': 41, 'reserved': True}, {'name': 'stride', 'type': 'u16', 'offset': 42, 'default': 1}, {'name': 'dilation', 'type': 'u16', 'offset': 44, 'default': 1}, {'name': 'groups', 'type': 'u16', 'offset': 46, 'default': 1}, {'name': 'input_fmt', 'type': 'u8', 'offset': 48, 'default': 0}, {'name': 'pad1', 'type': 'u8[3]', 'offset': 49, 'reserved': True}, {'name': 'residual_scale', 'type': 'f32', 'offset': 52, 'default': 1.0}, {'name': 'active_c', 'type': 'u16', 'offset': 56, 'default': 0}, {'name': 'total_c', 'type': 'u16', 'offset': 58, 'default': 0}, {'name': 'kernel_size', 'type': 'u16', 'offset': 60, 'default': 0}, {'name': 'pad2', 'type': 'u16', 'offset': 62, 'reserved': True}]
 
 @dataclass
 class SlotDesc:
@@ -284,6 +292,9 @@ class OpDesc:
     groups: int = 1
     input_fmt: int = 0
     residual_scale: float = 1.0
+    active_c: int = 0
+    total_c: int = 0
+    kernel_size: int = 0
 
     def pack(self) -> bytes:
         return struct.pack(
@@ -316,7 +327,10 @@ class OpDesc:
             self.input_fmt,
             b'\x00' * 3,
             self.residual_scale,
-            b'\x00' * 8,
+            self.active_c,
+            self.total_c,
+            self.kernel_size,
+            0,
         )
 
     @classmethod
@@ -349,6 +363,9 @@ class OpDesc:
             groups=v[24],
             input_fmt=v[25],
             residual_scale=v[27],
+            active_c=v[28],
+            total_c=v[29],
+            kernel_size=v[30],
         )
 
 
@@ -412,6 +429,7 @@ class BsrBuilder:
     recommended_halo_px: int = 20
     tile_align_px: int = 4
     flags: int = 0
+    format_version: int = 1
     required_features: int = REQUIRED_FEATURES_V1
     in_mean: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     in_scale: float = 1.0
@@ -516,11 +534,14 @@ class BsrBuilder:
         meta_off = weight_slab_off + weight_slab_size
         meta_crc = crc32c(meta_bytes)
 
+        if self.format_version not in (BSR_VERSION, BSR_VERSION_2):
+            raise ValueError(f"Unsupported format_version: {self.format_version}")
+
         def pack_header(ctrl_crc: int) -> bytes:
             return struct.pack(
                 HEADER_FMT,
                 BSR_MAGIC,
-                BSR_VERSION,
+                self.format_version,
                 self.flags,
                 self.arch_id,
                 self.scale,
@@ -575,7 +596,7 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
     version = _u16(blob, HEADER_OFFSETS["version"])
     if magic != BSR_MAGIC:
         raise ValueError(f"Bad magic: {magic!r}")
-    if version != BSR_VERSION:
+    if version != BSR_VERSION and version != BSR_VERSION_2:
         raise ValueError(f"Unsupported version: {version}")
 
     num_slots = _u16(blob, HEADER_OFFSETS["num_slots"])
@@ -690,7 +711,7 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError(f"Tensor offset {t.offset} is not 256-byte aligned")
         if t.offset > weight_size or t.byte_size > weight_size - t.offset:
             raise ValueError("Tensor exceeds weight slab bounds")
-        if t.layout > LAYOUT_TAIL_PIXSHUFFLE2X_RGBA:
+        if t.layout > LAYOUT_VEC_F16:
             raise ValueError("Unknown tensor layout")
         if t.dtype == DTYPE_F16:
             if t.offset + t.byte_size > f16_weights_size:
@@ -702,7 +723,11 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError("Invalid tensor dtype")
 
     for op in ops:
-        if op.opcode < OP_CONV3X3_DIRECT or op.opcode > OP_INPUT_PREPROCESS:
+        is_v2_op = op.opcode == OP_DWCONV_PARTIAL or op.opcode == OP_SIMPLE_GATE
+        if is_v2_op:
+            if version != BSR_VERSION_2:
+                raise ValueError("v2 opcode in v1 model")
+        elif op.opcode < OP_CONV3X3_DIRECT or op.opcode > OP_INPUT_PREPROCESS:
             raise ValueError("Invalid opcode")
         if op.act_kind > ACT_CLAMP_01:
             raise ValueError("Invalid activation")
@@ -710,6 +735,34 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError("Invalid epilogue flags")
         if op.in_c_pad % 4 != 0 or op.out_c_pad % 4 != 0 or op.out_c_pad == 0:
             raise ValueError("Invalid channel padding")
+        if op.opcode == OP_DWCONV_PARTIAL:
+            if op.kernel_size not in (5, 7, 9):
+                raise ValueError("Invalid DWCONV_PARTIAL kernel_size")
+            if op.active_c == 0 or op.active_c % 8 != 0 or op.total_c == 0 or op.total_c % 8 != 0 or op.active_c > op.total_c:
+                raise ValueError("Invalid DWCONV_PARTIAL channel split")
+            if op.in_c_pad != op.total_c or op.out_c_pad != op.total_c:
+                raise ValueError("DWCONV_PARTIAL total_c must match padded channels")
+            if op.weight_tid == NONE_ID or op.bias_tid == NONE_ID:
+                raise ValueError("DWCONV_PARTIAL missing weight/bias")
+            wt = tensors[op.weight_tid]
+            bt = tensors[op.bias_tid]
+            if (wt.dtype != DTYPE_F16 or wt.layout != LAYOUT_DWCONV_PARTIAL_F16
+                    or wt.byte_size < op.active_c * op.kernel_size * op.kernel_size * 2):
+                raise ValueError("DWCONV_PARTIAL invalid weight tensor")
+            if (bt.dtype != DTYPE_F16 or bt.layout != LAYOUT_VEC_F16
+                    or bt.byte_size < op.active_c * 2):
+                raise ValueError("DWCONV_PARTIAL invalid bias tensor")
+            if not math.isfinite(op.alpha) or op.alpha < 0.0:
+                raise ValueError("DWCONV_PARTIAL clamp_max must be finite and non-negative")
+            if op.act_kind != ACT_NONE or op.epilogue_flags != 0:
+                raise ValueError("DWCONV_PARTIAL requires no activation/epilogue")
+        elif op.opcode == OP_SIMPLE_GATE:
+            if op.in_c_pad % 16 != 0 or op.out_c_pad != op.in_c_pad // 2:
+                raise ValueError("Invalid SIMPLE_GATE channel split")
+            if op.total_c != 0 and op.total_c != op.in_c_pad:
+                raise ValueError("SIMPLE_GATE total_c mismatch")
+            if op.weight_tid != NONE_ID or op.bias_tid != NONE_ID or op.act_kind != ACT_NONE or op.epilogue_flags != 0:
+                raise ValueError("SIMPLE_GATE requires no weights/activation/epilogue")
         if op.in_slot0 >= num_slots or op.out_slot >= num_slots:
             raise ValueError("Op slot out of range")
         for sid in (op.in_slot1, op.in_slot2, op.scratch_slot):

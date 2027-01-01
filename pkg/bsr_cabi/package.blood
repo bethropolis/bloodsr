@@ -1,7 +1,6 @@
 // C ABI library (`libbloodsr`) over BloodSR native backends (CPU fallback + Vulkan).
-// Genuine C ABI entry points are implemented in pkg/bsr_cabi/src/lib.blood; the companion
-// shim in pkg/bsr_vk_ffi/csrc/cabi_shim.c provides C file loading, JSON buffer management,
-// and the progress-callback bridge.
+// Public bsr_* entry points, state, file loading, JSON and progress callback bridging are
+// implemented in pure Blood in pkg/bsr_cabi/src/lib.blood over pkg/bsr_vk.VkSys.
 Package {
     name: "bsr_cabi"
     caps: []
@@ -10,7 +9,7 @@ Package {
         Dep { name: "bsr_plan" }
         Dep { name: "bsr_cpu" }
         Dep { name: "bsr_vulkan" }
-        Dep { name: "bsr_vk_ffi", allow_ffi: true }
+        Dep { name: "bsr_vk", allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: [
@@ -21,6 +20,12 @@ Package {
             "bsr_model_load_file",
             "bsr_model_info_json",
             "bsr_upscale_rgba8",
+            "bsr_upscale_rgba8_ex",
+            "bsr_cancel_token_create",
+            "bsr_cancel_token_cancel",
+            "bsr_cancel_token_is_cancelled",
+            "bsr_cancel_token_reset",
+            "bsr_cancel_token_destroy",
             "bsr_self_test",
             "bsr_destroy",
             "bsr_native_abi_version",

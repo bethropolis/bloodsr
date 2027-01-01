@@ -1,0 +1,251 @@
+namespace bsr_vk
+
+// Compute pipeline creation (SPIR-V modules + specialization constants) and the
+// persistent VkPipelineCache load/save helpers.
+
+@derive(Copy)
+pub struct PipelineState {
+    pub pipeline: u64 = 0u64
+}
+
+pub fn pipeline_get_state(pipe: Pipeline) -> Option<PipelineState> {
+    std.hot.try_with_box<PipelineState, PipelineState>(pipe.raw, |ps| ps)
+}
+
+pub fn pipeline_vk_handle_raw(pipe: Pipeline) -> u64 {
+    match pipeline_get_state(pipe) {
+        .Some(ps) => ps.pipeline,
+        .None => 0u64,
+    }
+}
+
+pub fn pipeline_create_spec_raw(
+    ctx: Context,
+    spirv_words: [u32],
+    spec: SpecConstants,
+    has_spec: bool,
+) -> Option<Pipeline> needs { std.Unsafe, Platform } {
+    set_error(BSR_VK_OK)
+    if spirv_words.len() < 5u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return Option.None
+    }
+    let boxed = std.hot.try_with_box_mut<ContextState, Option<Pipeline>>(ctx.raw, |mut st| {
+        let s = Scratch.new()
+        defer s.free_all()
+        let device = st.device
+        let d = st.ddisp
+        if device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        let words_ptr = s.put_slice(spirv_words)
+        let smci_ptr = s.put(VkShaderModuleCreateInfo {
+            codeSize: spirv_words.len() * 4u64,
+            pCode: words_ptr,
+        })
+        let mod_out = s.alloc(8u64)
+        write_u64(mod_out, 0u64)
+        if Platform.create_shader_module(d.create_shader_module, device, smci_ptr, 0u64, mod_out) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SHADER)
+            return Option.None
+        }
+        let module = read_u64(mod_out)
+        let spec_info_ptr: u64 = if has_spec {
+            let esize = std.mem.size_of<VkSpecializationMapEntry>()
+            let entries_ptr = s.alloc(esize * 5u64)
+            let ei: u64 = 0u64
+            while ei < 5u64 {
+                write_struct(entries_ptr + ei * esize, VkSpecializationMapEntry {
+                    constantID: ei.to_u32(),
+                    offset: (ei * 4u64).to_u32(),
+                    size: 4u64,
+                })
+                ei += 1u64
+            }
+            let spec_ptr = s.put(spec)
+            s.put(VkSpecializationInfo {
+                mapEntryCount: 5u32,
+                pMapEntries: entries_ptr,
+                dataSize: 20u64,
+                pData: spec_ptr,
+            })
+        } else { 0u64 }
+        let main_name = s.put_cstr("main")
+        let stage = VkPipelineShaderStageCreateInfo {
+            stage: VK_SHADER_STAGE_COMPUTE_BIT,
+            module: module,
+            pName: main_name,
+            pSpecializationInfo: spec_info_ptr,
+        }
+        let pci_ptr = s.put(VkComputePipelineCreateInfo {
+            stage: stage,
+            layout: st.pipeline_layout,
+        })
+        let pipe_out = s.alloc(8u64)
+        write_u64(pipe_out, 0u64)
+        let vr = Platform.create_compute_pipelines(
+            d.create_compute_pipelines, device, st.pipeline_cache,
+            1u32, pci_ptr, 0u64, pipe_out)
+        Platform.destroy_shader_module(d.destroy_shader_module, device, module, 0u64)
+        if vr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SHADER)
+            return Option.None
+        }
+        let vkpipe = read_u64(pipe_out)
+        if vkpipe == 0u64 {
+            set_error(BSR_VK_ERR_SHADER)
+            return Option.None
+        }
+        let ps = PipelineState { pipeline: vkpipe }
+        match std.hot.try_box_new_shared<PipelineState>(move ps) {
+            .Ok(raw) => Option.Some(Pipeline { raw: raw }),
+            .Err(moved) => {
+                let _ = moved
+                Platform.destroy_pipeline(d.destroy_pipeline, device, vkpipe, 0u64)
+                set_error(BSR_VK_ERR_OOM)
+                Option.None
+            }
+        }
+    })
+    match boxed {
+        .Some(v) => v,
+        .None => Option.None,
+    }
+}
+
+pub fn pipeline_create_raw(
+    ctx: Context,
+    spirv_words: [u32],
+    spec: SpecConstants,
+) -> Option<Pipeline> needs { std.Unsafe, Platform } {
+    pipeline_create_spec_raw(ctx, spirv_words, spec, true)
+}
+
+pub fn pipeline_destroy_raw(ctx: Context, pipe: Pipeline) needs { std.Unsafe, Platform } {
+    match std.hot.try_box_into_inner<PipelineState>(pipe.raw) {
+        .Some(ps) => {
+            if ps.pipeline != 0u64 {
+                let r = std.hot.try_with_box_mut<ContextState, bool>(ctx.raw, |mut st| {
+                    if st.device != 0u64 && st.ddisp.destroy_pipeline != 0u64 {
+                        Platform.destroy_pipeline(st.ddisp.destroy_pipeline, st.device, ps.pipeline, 0u64)
+                    }
+                    true
+                })
+                let _ = r
+            }
+        }
+        .None => ()
+    }
+}
+
+pub fn pipeline_cache_load_raw(ctx: Context, data: [u8]) -> i32 needs { std.Unsafe, Platform } {
+    if data.len() == 0u64 {
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        if st.device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        let s = Scratch.new()
+        defer s.free_all()
+        let data_ptr = s.put_bytes(data)
+        let ci_ptr = s.put(VkPipelineCacheCreateInfo {
+            initialDataSize: data.len(),
+            pInitialData: data_ptr,
+        })
+        let cache_out = s.alloc(8u64)
+        write_u64(cache_out, 0u64)
+        let d = st.ddisp
+        if Platform.create_pipeline_cache(d.create_pipeline_cache, st.device, ci_ptr, 0u64, cache_out) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SHADER)
+            return BSR_VK_ERR_SHADER
+        }
+        let new_cache = read_u64(cache_out)
+        if st.pipeline_cache != 0u64 && d.destroy_pipeline_cache != 0u64 {
+            Platform.destroy_pipeline_cache(d.destroy_pipeline_cache, st.device, st.pipeline_cache, 0u64)
+        }
+        st.pipeline_cache = new_cache
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => BSR_VK_ERR_INVALID_ARG,
+    }
+}
+
+pub fn pipeline_cache_save_raw(
+    ctx: Context,
+    mut out_data: [u8],
+    mut inout_size: u32,
+) -> i32 needs { std.Unsafe, Platform } {
+    let cap = out_data.len()
+    let r = std.hot.try_with_box_mut<ContextState, (i32, u32, Vec<u8>)>(ctx.raw, |mut st| {
+        if st.device == 0u64 || st.pipeline_cache == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return (BSR_VK_ERR_INVALID_ARG, 0u32, Vec.new<u8>())
+        }
+        let s = Scratch.new()
+        defer s.free_all()
+        let size_slot = s.alloc(8u64)
+        write_u64(size_slot, 0u64)
+        let fp = st.ddisp.get_pipeline_cache_data
+        let vr = Platform.get_pipeline_cache_data(fp, st.device, st.pipeline_cache, size_slot, 0u64)
+        if vr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u32, Vec.new<u8>())
+        }
+        let needed = read_u64(size_slot)
+        if cap == 0u64 || cap < needed || inout_size.to_u64() < needed {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return (BSR_VK_ERR_INVALID_ARG, needed.to_u32(), Vec.new<u8>())
+        }
+        let data_ptr = s.alloc(needed)
+        write_u64(size_slot, cap)
+        let vr2 = Platform.get_pipeline_cache_data(fp, st.device, st.pipeline_cache, size_slot, data_ptr)
+        if vr2 != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u32, Vec.new<u8>())
+        }
+        let got = read_u64(size_slot)
+        if got > cap {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return (BSR_VK_ERR_INVALID_ARG, got.to_u32(), Vec.new<u8>())
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(got)
+        let i: u64 = 0u64
+        while i < got {
+            out.push(read_u8(data_ptr + i))
+            i += 1u64
+        }
+        set_error(BSR_VK_OK)
+        (BSR_VK_OK, got.to_u32(), out)
+    })
+    match r {
+        .Some(t) => {
+            let (code, sz, data) = t
+            inout_size = sz
+            if code == BSR_VK_OK {
+                let i: u64 = 0u64
+                while i < data.len() && i < out_data.len() {
+                    out_data[i] = data[i]
+                    i += 1u64
+                }
+            }
+            code
+        }
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn pipeline_vk_handle_by_raw(raw: u64) -> u64 {
+    match std.hot.try_with_box<PipelineState, u64>(raw, |ps| ps.pipeline) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}

@@ -1,0 +1,1105 @@
+namespace bsr_vk
+
+// ============================================================================
+// Raw Vulkan ABI + native platform boundary.
+// Only this file and loader.blood contain raw FFI, `std.Unsafe`, libc calls,
+// and dynamic-loader access. All higher modules use this layer as a safe API.
+// ============================================================================
+
+// ---- Result codes ---------------------------------------------------------
+pub const VK_SUCCESS: i32 = 0i32
+pub const VK_NOT_READY: i32 = 1i32
+pub const VK_TIMEOUT: i32 = 2i32
+pub const VK_INCOMPLETE: i32 = 5i32
+
+// ---- Boolean + API versions ----------------------------------------------
+pub const VK_FALSE: u32 = 0u32
+pub const VK_TRUE: u32 = 1u32
+
+pub const VK_API_VERSION_1_0: u32 = 4194304u32
+
+pub fn vk_make_api_version(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 22u32) | (minor << 12u32) | (patch & 0xfffu32)
+}
+
+pub const VK_API_VERSION_1_1: u32 = 4198400u32
+pub const VK_API_VERSION_1_2: u32 = 4202496u32
+pub const VK_API_VERSION_1_3: u32 = 4206592u32
+
+// ---- Structure types (64-bit LP64 Vulkan 1.3/1.4 headers) ----------------
+pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0u32
+pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1u32
+pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2u32
+pub const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3u32
+pub const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4u32
+pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5u32
+pub const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6u32
+pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8u32
+pub const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11u32
+pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12u32
+pub const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16u32
+pub const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17u32
+pub const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18u32
+pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29u32
+pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30u32
+pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39u32
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40u32
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42u32
+pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46u32
+pub const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER: u32 = 44u32
+pub const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1000244001u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1000094000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1000083000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: u32 = 1000257000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: u32 = 1000314007u32
+pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1000060000u32
+pub const VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT: u32 = 1000178000u32
+pub const VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT: u32 = 1000178001u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT: u32 = 1000178002u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT: u32 = 1000260000u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1000506000u32
+pub const VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1000506001u32
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1000506002u32
+pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: u32 = 1000314000u32
+pub const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1000314001u32
+pub const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1000314003u32
+pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1000314004u32
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: u32 = 1000314006u32
+
+// ---- Flags / enums --------------------------------------------------------
+pub const VK_QUEUE_GRAPHICS_BIT: u32 = 1u32
+pub const VK_QUEUE_COMPUTE_BIT: u32 = 2u32
+pub const VK_QUEUE_TRANSFER_BIT: u32 = 4u32
+
+pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0u32
+
+pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1u32
+pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2u32
+pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 32u32
+pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: u32 = 131072u32
+
+pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1u32
+pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2u32
+pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4u32
+pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 8u32
+
+pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 2u32
+
+pub const VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: u32 = 128u32
+
+pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2u32
+pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0u32
+pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 1u32
+pub const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 1u32
+pub const VK_QUERY_TYPE_TIMESTAMP: u32 = 2u32
+pub const VK_QUERY_RESULT_64_BIT: u32 = 1u32
+pub const VK_QUERY_RESULT_WAIT_BIT: u32 = 2u32
+
+pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1u32
+pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 32u32
+pub const VK_COMPONENT_TYPE_FLOAT16_KHR: u32 = 0u32
+pub const VK_COMPONENT_TYPE_FLOAT32_KHR: u32 = 1u32
+pub const VK_SCOPE_DEVICE_KHR: u32 = 1u32
+pub const VK_SCOPE_WORKGROUP_KHR: u32 = 2u32
+pub const VK_SCOPE_SUBGROUP_KHR: u32 = 3u32
+
+pub const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1u32
+pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 2048u32
+pub const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096u32
+pub const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192u32
+
+pub const VK_ACCESS_SHADER_READ_BIT: u32 = 32u32
+pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 64u32
+pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 2048u32
+pub const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 4096u32
+pub const VK_ACCESS_HOST_READ_BIT: u32 = 8192u32
+pub const VK_ACCESS_HOST_WRITE_BIT: u32 = 16384u32
+
+pub const VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT: u64 = 1u64
+pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: u64 = 2048u64
+pub const VK_PIPELINE_STAGE_2_TRANSFER_BIT: u64 = 4096u64
+pub const VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT: u64 = 8192u64
+
+pub const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: u64 = 8589934592u64
+pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: u64 = 17179869184u64
+pub const VK_ACCESS_2_TRANSFER_READ_BIT: u64 = 2048u64
+pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: u64 = 4096u64
+pub const VK_ACCESS_2_HOST_READ_BIT: u64 = 8192u64
+pub const VK_ACCESS_2_HOST_WRITE_BIT: u64 = 16384u64
+
+pub const VK_WHOLE_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFF_FFFFu32
+
+// ---- Extension names ------------------------------------------------------
+pub const EXT_SHADER_FLOAT16_INT8: str = "VK_KHR_shader_float16_int8"
+pub const EXT_16BIT_STORAGE: str = "VK_KHR_16bit_storage"
+pub const EXT_BUFFER_DEVICE_ADDRESS: str = "VK_KHR_buffer_device_address"
+pub const EXT_SYNCHRONIZATION2: str = "VK_KHR_synchronization2"
+pub const EXT_EXTERNAL_MEMORY_HOST: str = "VK_EXT_external_memory_host"
+pub const EXT_SHADER_ATOMIC_FLOAT: str = "VK_EXT_shader_atomic_float"
+pub const EXT_COOPERATIVE_MATRIX: str = "VK_KHR_cooperative_matrix"
+
+// ============================================================================
+// @repr(C) Vulkan structs (LP64 layout, verified by abi_layout_tests.blood)
+// ============================================================================
+
+@derive(Copy)
+@repr(C)
+pub struct VkApplicationInfo {
+    pub sType: u32 = 0u32
+    pub pNext: u64 = 0u64
+    pub pApplicationName: u64 = 0u64
+    pub applicationVersion: u32 = 0u32
+    pub pEngineName: u64 = 0u64
+    pub engineVersion: u32 = 0u32
+    pub apiVersion: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkInstanceCreateInfo {
+    pub sType: u32 = 1u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub pApplicationInfo: u64 = 0u64
+    pub enabledLayerCount: u32 = 0u32
+    pub ppEnabledLayerNames: u64 = 0u64
+    pub enabledExtensionCount: u32 = 0u32
+    pub ppEnabledExtensionNames: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceLimits {
+    pub _pad0: [u8; 32] = [0u8; 32]
+    pub maxPushConstantsSize: u32 = 0u32
+    pub _pad1: [u8; 180] = [0u8; 180]
+    pub maxComputeSharedMemorySize: u32 = 0u32
+    pub maxComputeWorkGroupCount: [u32; 3] = [0u32; 3]
+    pub maxComputeWorkGroupInvocations: u32 = 0u32
+    pub maxComputeWorkGroupSize: [u32; 3] = [0u32; 3]
+    pub _pad2: [u8; 80] = [0u8; 80]
+    pub minStorageBufferOffsetAlignment: u64 = 0u64
+    pub _pad3: [u8; 84] = [0u8; 84]
+    pub timestampComputeAndGraphics: u32 = 0u32
+    pub timestampPeriod: f32 = 0.0f32
+    pub _pad4: [u8; 68] = [0u8; 68]
+    pub nonCoherentAtomSize: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceSparseProperties {
+    pub residencyStandard2DBlockShape: u32 = 0u32
+    pub residencyStandard2DMultisampleBlockShape: u32 = 0u32
+    pub residencyStandard3DBlockShape: u32 = 0u32
+    pub residencyAlignedMipSize: u32 = 0u32
+    pub residencyNonResidentStrict: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceProperties {
+    pub apiVersion: u32 = 0u32
+    pub driverVersion: u32 = 0u32
+    pub vendorID: u32 = 0u32
+    pub deviceID: u32 = 0u32
+    pub deviceType: u32 = 0u32
+    pub deviceName: [u8; 256] = [0u8; 256]
+    pub pipelineCacheUUID: [u8; 16] = [0u8; 16]
+    pub limits: VkPhysicalDeviceLimits = VkPhysicalDeviceLimits {}
+    pub sparseProperties: VkPhysicalDeviceSparseProperties = VkPhysicalDeviceSparseProperties {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceProperties2 {
+    pub sType: u32 = 1000059001u32
+    pub pNext: u64 = 0u64
+    pub properties: VkPhysicalDeviceProperties = VkPhysicalDeviceProperties {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceFeatures {
+    pub _pad0: [u32; 40] = [0u32; 40]
+    pub shaderInt64: u32 = 0u32
+    pub _pad1: [u32; 14] = [0u32; 14]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceFeatures2 {
+    pub sType: u32 = 1000059000u32
+    pub pNext: u64 = 0u64
+    pub features: VkPhysicalDeviceFeatures = VkPhysicalDeviceFeatures {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDevice16BitStorageFeatures {
+    pub sType: u32 = 1000083000u32
+    pub pNext: u64 = 0u64
+    pub storageBuffer16BitAccess: u32 = 0u32
+    pub uniformAndStorageBuffer16BitAccess: u32 = 0u32
+    pub storagePushConstant16: u32 = 0u32
+    pub storageInputOutput16: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceShaderFloat16Int8Features {
+    pub sType: u32 = 1000082000u32
+    pub pNext: u64 = 0u64
+    pub shaderFloat16: u32 = 0u32
+    pub shaderInt8: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceBufferDeviceAddressFeatures {
+    pub sType: u32 = 1000257000u32
+    pub pNext: u64 = 0u64
+    pub bufferDeviceAddress: u32 = 0u32
+    pub bufferDeviceAddressCaptureReplay: u32 = 0u32
+    pub bufferDeviceAddressMultiDevice: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceSynchronization2Features {
+    pub sType: u32 = 1000314007u32
+    pub pNext: u64 = 0u64
+    pub synchronization2: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceSubgroupProperties {
+    pub sType: u32 = 1000094000u32
+    pub pNext: u64 = 0u64
+    pub subgroupSize: u32 = 0u32
+    pub supportedStages: u32 = 0u32
+    pub supportedOperations: u32 = 0u32
+    pub quadOperationsInAllStages: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT {
+    pub sType: u32 = 1000178002u32
+    pub pNext: u64 = 0u64
+    pub minImportedHostPointerAlignment: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceShaderAtomicFloatFeaturesEXT {
+    pub sType: u32 = 1000260000u32
+    pub pNext: u64 = 0u64
+    pub shaderBufferFloat32Atomics: u32 = 0u32
+    pub shaderBufferFloat32AtomicAdd: u32 = 0u32
+    pub shaderBufferFloat64Atomics: u32 = 0u32
+    pub shaderBufferFloat64AtomicAdd: u32 = 0u32
+    pub shaderSharedFloat32Atomics: u32 = 0u32
+    pub shaderSharedFloat32AtomicAdd: u32 = 0u32
+    pub shaderSharedFloat64Atomics: u32 = 0u32
+    pub shaderSharedFloat64AtomicAdd: u32 = 0u32
+    pub shaderImageFloat32Atomics: u32 = 0u32
+    pub shaderImageFloat32AtomicAdd: u32 = 0u32
+    pub sparseImageFloat32Atomics: u32 = 0u32
+    pub sparseImageFloat32AtomicAdd: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    pub sType: u32 = 1000506000u32
+    pub pNext: u64 = 0u64
+    pub cooperativeMatrix: u32 = 0u32
+    pub cooperativeMatrixRobustBufferAccess: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+    pub sType: u32 = 1000506002u32
+    pub pNext: u64 = 0u64
+    pub cooperativeMatrixSupportedStages: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkCooperativeMatrixPropertiesKHR {
+    pub sType: u32 = 1000506001u32
+    pub pNext: u64 = 0u64
+    pub MSize: u32 = 0u32
+    pub NSize: u32 = 0u32
+    pub KSize: u32 = 0u32
+    pub AType: u32 = 0u32
+    pub BType: u32 = 0u32
+    pub CType: u32 = 0u32
+    pub ResultType: u32 = 0u32
+    pub saturatingAccumulation: u32 = 0u32
+    pub scope: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkExtent3D {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub depth: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryType {
+    pub propertyFlags: u32 = 0u32
+    pub heapIndex: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryHeap {
+    pub size: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPhysicalDeviceMemoryProperties {
+    pub memoryTypeCount: u32 = 0u32
+    pub memoryTypes: [VkMemoryType; 32] = [VkMemoryType {}; 32]
+    pub memoryHeapCount: u32 = 0u32
+    pub memoryHeaps: [VkMemoryHeap; 16] = [VkMemoryHeap {}; 16]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkQueueFamilyProperties {
+    pub queueFlags: u32 = 0u32
+    pub queueCount: u32 = 0u32
+    pub timestampValidBits: u32 = 0u32
+    pub minImageTransferGranularity: VkExtent3D = VkExtent3D {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkExtensionProperties {
+    pub extensionName: [u8; 256] = [0u8; 256]
+    pub specVersion: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkDeviceQueueCreateInfo {
+    pub sType: u32 = 2u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub queueFamilyIndex: u32 = 0u32
+    pub queueCount: u32 = 0u32
+    pub pQueuePriorities: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkDeviceCreateInfo {
+    pub sType: u32 = 3u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub queueCreateInfoCount: u32 = 0u32
+    pub pQueueCreateInfos: u64 = 0u64
+    pub enabledLayerCount: u32 = 0u32
+    pub ppEnabledLayerNames: u64 = 0u64
+    pub enabledExtensionCount: u32 = 0u32
+    pub ppEnabledExtensionNames: u64 = 0u64
+    pub pEnabledFeatures: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryRequirements {
+    pub size: u64 = 0u64
+    pub alignment: u64 = 0u64
+    pub memoryTypeBits: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkBufferCreateInfo {
+    pub sType: u32 = 12u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub size: u64 = 0u64
+    pub usage: u32 = 0u32
+    pub sharingMode: u32 = 0u32
+    pub queueFamilyIndexCount: u32 = 0u32
+    pub pQueueFamilyIndices: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryAllocateInfo {
+    pub sType: u32 = 5u32
+    pub pNext: u64 = 0u64
+    pub allocationSize: u64 = 0u64
+    pub memoryTypeIndex: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryAllocateFlagsInfo {
+    pub sType: u32 = 1000060000u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub deviceMask: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkImportMemoryHostPointerInfoEXT {
+    pub sType: u32 = 1000178000u32
+    pub pNext: u64 = 0u64
+    pub handleType: u32 = 0u32
+    pub _pad0: u32 = 0u32
+    pub pHostPointer: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryHostPointerPropertiesEXT {
+    pub sType: u32 = 1000178001u32
+    pub pNext: u64 = 0u64
+    pub memoryTypeBits: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMappedMemoryRange {
+    pub sType: u32 = 6u32
+    pub pNext: u64 = 0u64
+    pub memory: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkBufferDeviceAddressInfo {
+    pub sType: u32 = 1000244001u32
+    pub pNext: u64 = 0u64
+    pub buffer: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkBufferMemoryBarrier2 {
+    pub sType: u32 = 1000314001u32
+    pub pNext: u64 = 0u64
+    pub srcStageMask: u64 = 0u64
+    pub srcAccessMask: u64 = 0u64
+    pub dstStageMask: u64 = 0u64
+    pub dstAccessMask: u64 = 0u64
+    pub srcQueueFamilyIndex: u32 = 0u32
+    pub dstQueueFamilyIndex: u32 = 0u32
+    pub buffer: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryBarrier2 {
+    pub sType: u32 = 1000314000u32
+    pub pNext: u64 = 0u64
+    pub srcStageMask: u64 = 0u64
+    pub srcAccessMask: u64 = 0u64
+    pub dstStageMask: u64 = 0u64
+    pub dstAccessMask: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkDependencyInfo {
+    pub sType: u32 = 1000314003u32
+    pub pNext: u64 = 0u64
+    pub dependencyFlags: u32 = 0u32
+    pub memoryBarrierCount: u32 = 0u32
+    pub pMemoryBarriers: u64 = 0u64
+    pub bufferMemoryBarrierCount: u32 = 0u32
+    pub pBufferMemoryBarriers: u64 = 0u64
+    pub imageMemoryBarrierCount: u32 = 0u32
+    pub pImageMemoryBarriers: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkMemoryBarrier {
+    pub sType: u32 = 46u32
+    pub pNext: u64 = 0u64
+    pub srcAccessMask: u32 = 0u32
+    pub dstAccessMask: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkBufferMemoryBarrier {
+    pub sType: u32 = 44u32
+    pub pNext: u64 = 0u64
+    pub srcAccessMask: u32 = 0u32
+    pub dstAccessMask: u32 = 0u32
+    pub srcQueueFamilyIndex: u32 = 0u32
+    pub dstQueueFamilyIndex: u32 = 0u32
+    pub buffer: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkCommandPoolCreateInfo {
+    pub sType: u32 = 39u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub queueFamilyIndex: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkCommandBufferAllocateInfo {
+    pub sType: u32 = 40u32
+    pub pNext: u64 = 0u64
+    pub commandPool: u64 = 0u64
+    pub level: u32 = 0u32
+    pub commandBufferCount: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkCommandBufferBeginInfo {
+    pub sType: u32 = 42u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub pInheritanceInfo: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkFenceCreateInfo {
+    pub sType: u32 = 8u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkSubmitInfo {
+    pub sType: u32 = 4u32
+    pub pNext: u64 = 0u64
+    pub waitSemaphoreCount: u32 = 0u32
+    pub pWaitSemaphores: u64 = 0u64
+    pub pWaitDstStageMask: u64 = 0u64
+    pub commandBufferCount: u32 = 0u32
+    pub pCommandBuffers: u64 = 0u64
+    pub signalSemaphoreCount: u32 = 0u32
+    pub pSignalSemaphores: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkCommandBufferSubmitInfo {
+    pub sType: u32 = 1000314006u32
+    pub pNext: u64 = 0u64
+    pub commandBuffer: u64 = 0u64
+    pub deviceMask: u32 = 0u32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkSubmitInfo2 {
+    pub sType: u32 = 1000314004u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub waitSemaphoreInfoCount: u32 = 0u32
+    pub pWaitSemaphoreInfos: u64 = 0u64
+    pub commandBufferInfoCount: u32 = 0u32
+    pub pCommandBufferInfos: u64 = 0u64
+    pub signalSemaphoreInfoCount: u32 = 0u32
+    pub pSignalSemaphoreInfos: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkQueryPoolCreateInfo {
+    pub sType: u32 = 11u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub queryType: u32 = 0u32
+    pub queryCount: u32 = 0u32
+    pub pipelineStatistics: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkShaderModuleCreateInfo {
+    pub sType: u32 = 16u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub codeSize: u64 = 0u64
+    pub pCode: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkSpecializationMapEntry {
+    pub constantID: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub size: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkSpecializationInfo {
+    pub mapEntryCount: u32 = 0u32
+    pub pMapEntries: u64 = 0u64
+    pub dataSize: u64 = 0u64
+    pub pData: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPipelineShaderStageCreateInfo {
+    pub sType: u32 = 18u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub stage: u32 = 0u32
+    pub module: u64 = 0u64
+    pub pName: u64 = 0u64
+    pub pSpecializationInfo: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPipelineLayoutCreateInfo {
+    pub sType: u32 = 30u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub setLayoutCount: u32 = 0u32
+    pub pSetLayouts: u64 = 0u64
+    pub pushConstantRangeCount: u32 = 0u32
+    pub pPushConstantRanges: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPushConstantRange {
+    pub stageFlags: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub size: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkPipelineCacheCreateInfo {
+    pub sType: u32 = 17u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub initialDataSize: u64 = 0u64
+    pub pInitialData: u64 = 0u64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkComputePipelineCreateInfo {
+    pub sType: u32 = 29u32
+    pub pNext: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub stage: VkPipelineShaderStageCreateInfo = VkPipelineShaderStageCreateInfo {}
+    pub layout: u64 = 0u64
+    pub basePipelineHandle: u64 = 0u64
+    pub basePipelineIndex: i32 = 0i32
+    pub _pad0: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct VkBufferCopy {
+    pub srcOffset: u64 = 0u64
+    pub dstOffset: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+// ============================================================================
+// Raw platform / native ABI services (only abi.blood and loader.blood use these)
+// ============================================================================
+
+/// Unified native platform ABI: libc, tiny C glue, dynamic loader, and direct
+/// Vulkan @indirect entry points called through driver-resolved pointers.
+pub extern service Platform {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(ptr: u64) = "free"
+    fn memcpy_raw(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memcpy_from(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn memcpy_to(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn memset_raw(dst: u64, c: i32, n: u64) -> u64 = "memset"
+    fn posix_memalign(memptr: u64, alignment: u64, size: u64) -> i32 = "posix_memalign"
+
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    fn pread_raw(fd: i32, buf: u64, count: u64, offset: i64) -> i64 = "pread"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn getpagesize() -> i32 = "getpagesize"
+
+    fn glue_clear_error() = "bsr_glue_clear_error"
+    fn glue_set_error(@ptr msg: [u8], len: u64) = "bsr_glue_set_error"
+    fn glue_error_ptr() -> u64 = "bsr_glue_error_ptr"
+    fn glue_set_vk_error(code: i32) = "bsr_glue_set_vk_error"
+    fn glue_get_vk_error() -> i32 = "bsr_glue_get_vk_error"
+    fn glue_call_progress(fp: u64, stage: u32, done: u32, total: u32,
+                          tile_index: u32, op_index: u32, op_total: u32, user: u64) = "bsr_glue_call_progress"
+    fn glue_android_report(@ptr data: [u8], len: u64) = "bsr_glue_android_write_report"
+    fn glue_write_file_raw(@ptr path: [u8], path_len: u64,
+                           @ptr data: [u8], data_len: u64) -> i32 = "bsr_glue_write_file_raw"
+    fn glue_peak_rss_kb() -> u64 = "bsr_glue_peak_rss_kb"
+    fn glue_self_binary_size() -> u64 = "bsr_glue_self_binary_size"
+    fn glue_cancel_create() -> u64 = "bsr_glue_cancel_create"
+    fn glue_cancel_cancel(handle: u64) = "bsr_glue_cancel_cancel"
+    fn glue_cancel_is_cancelled(handle: u64) -> i32 = "bsr_glue_cancel_is_cancelled"
+    fn glue_cancel_reset(handle: u64) = "bsr_glue_cancel_reset"
+    fn glue_cancel_destroy(handle: u64) = "bsr_glue_cancel_destroy"
+
+    @indirect
+    fn get_instance_proc_addr(fp: u64, instance: u64, pName: std.ffi.CStr) -> u64
+    @indirect
+    fn get_device_proc_addr(fp: u64, device: u64, pName: std.ffi.CStr) -> u64
+    @indirect
+    fn enumerate_instance_version(fp: u64, pApiVersion: u64) -> i32
+    @indirect
+    fn create_instance(fp: u64, pCreateInfo: u64, pAllocator: u64, pInstance: u64) -> i32
+    @indirect
+    fn destroy_instance(fp: u64, instance: u64, pAllocator: u64)
+    @indirect
+    fn enumerate_physical_devices(fp: u64, instance: u64, pPhysicalDeviceCount: u64, pPhysicalDevices: u64) -> i32
+    @indirect
+    fn get_physical_device_properties2(fp: u64, physicalDevice: u64, pProperties: u64)
+    @indirect
+    fn get_physical_device_features2(fp: u64, physicalDevice: u64, pFeatures: u64)
+    @indirect
+    fn get_physical_device_queue_family_properties(fp: u64, physicalDevice: u64, pQueueFamilyPropertyCount: u64, pQueueFamilyProperties: u64)
+    @indirect
+    fn get_physical_device_memory_properties(fp: u64, physicalDevice: u64, pMemoryProperties: u64)
+    @indirect
+    fn enumerate_device_extension_properties(fp: u64, physicalDevice: u64, pLayerName: u64, pPropertyCount: u64, pProperties: u64) -> i32
+    @indirect
+    fn get_physical_device_cooperative_matrix_properties_khr(fp: u64, physicalDevice: u64, pPropertyCount: u64, pProperties: u64) -> i32
+    @indirect
+    fn create_device(fp: u64, physicalDevice: u64, pCreateInfo: u64, pAllocator: u64, pDevice: u64) -> i32
+    @indirect
+    fn destroy_device(fp: u64, device: u64, pAllocator: u64)
+    @indirect
+    fn get_device_queue(fp: u64, device: u64, queueFamilyIndex: u32, queueIndex: u32, pQueue: u64)
+    @indirect
+    fn create_command_pool(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pCommandPool: u64) -> i32
+    @indirect
+    fn destroy_command_pool(fp: u64, device: u64, commandPool: u64, pAllocator: u64)
+    @indirect
+    fn allocate_command_buffers(fp: u64, device: u64, pAllocateInfo: u64, pCommandBuffers: u64) -> i32
+    @indirect
+    fn free_command_buffers(fp: u64, device: u64, commandPool: u64, commandBufferCount: u32, pCommandBuffers: u64)
+    @indirect
+    fn reset_command_buffer(fp: u64, commandBuffer: u64, flags: u32) -> i32
+    @indirect
+    fn begin_command_buffer(fp: u64, commandBuffer: u64, pBeginInfo: u64) -> i32
+    @indirect
+    fn end_command_buffer(fp: u64, commandBuffer: u64) -> i32
+    @indirect
+    fn create_fence(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pFence: u64) -> i32
+    @indirect
+    fn destroy_fence(fp: u64, device: u64, fence: u64, pAllocator: u64)
+    @indirect
+    fn wait_for_fences(fp: u64, device: u64, fenceCount: u32, pFences: u64, waitAll: u32, timeout: u64) -> i32
+    @indirect
+    fn reset_fences(fp: u64, device: u64, fenceCount: u32, pFences: u64) -> i32
+    @indirect
+    fn create_buffer(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pBuffer: u64) -> i32
+    @indirect
+    fn destroy_buffer(fp: u64, device: u64, buffer: u64, pAllocator: u64)
+    @indirect
+    fn get_buffer_memory_requirements(fp: u64, device: u64, buffer: u64, pMemoryRequirements: u64)
+    @indirect
+    fn allocate_memory(fp: u64, device: u64, pAllocateInfo: u64, pAllocator: u64, pMemory: u64) -> i32
+    @indirect
+    fn free_memory(fp: u64, device: u64, memory: u64, pAllocator: u64)
+    @indirect
+    fn bind_buffer_memory(fp: u64, device: u64, buffer: u64, memory: u64, memoryOffset: u64) -> i32
+    @indirect
+    fn map_memory(fp: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, ppData: u64) -> i32
+    @indirect
+    fn unmap_memory(fp: u64, device: u64, memory: u64)
+    @indirect
+    fn flush_mapped_memory_ranges(fp: u64, device: u64, memoryRangeCount: u32, pMemoryRanges: u64) -> i32
+    @indirect
+    fn invalidate_mapped_memory_ranges(fp: u64, device: u64, memoryRangeCount: u32, pMemoryRanges: u64) -> i32
+    @indirect
+    fn get_buffer_device_address(fp: u64, device: u64, pInfo: u64) -> u64
+    @indirect
+    fn create_shader_module(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pShaderModule: u64) -> i32
+    @indirect
+    fn destroy_shader_module(fp: u64, device: u64, shaderModule: u64, pAllocator: u64)
+    @indirect
+    fn create_pipeline_layout(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pPipelineLayout: u64) -> i32
+    @indirect
+    fn destroy_pipeline_layout(fp: u64, device: u64, pipelineLayout: u64, pAllocator: u64)
+    @indirect
+    fn create_pipeline_cache(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pPipelineCache: u64) -> i32
+    @indirect
+    fn destroy_pipeline_cache(fp: u64, device: u64, pipelineCache: u64, pAllocator: u64)
+    @indirect
+    fn get_pipeline_cache_data(fp: u64, device: u64, pipelineCache: u64, pDataSize: u64, pData: u64) -> i32
+    @indirect
+    fn create_compute_pipelines(fp: u64, device: u64, pipelineCache: u64, createInfoCount: u32, pCreateInfos: u64, pAllocator: u64, pPipelines: u64) -> i32
+    @indirect
+    fn destroy_pipeline(fp: u64, device: u64, pipeline: u64, pAllocator: u64)
+    @indirect
+    fn cmd_bind_pipeline(fp: u64, commandBuffer: u64, pipelineBindPoint: u32, pipeline: u64)
+    @indirect
+    fn cmd_push_constants(fp: u64, commandBuffer: u64, layout: u64, stageFlags: u32, offset: u32, size: u32, pValues: u64)
+    @indirect
+    fn cmd_dispatch(fp: u64, commandBuffer: u64, groupCountX: u32, groupCountY: u32, groupCountZ: u32)
+    @indirect
+    fn cmd_fill_buffer(fp: u64, commandBuffer: u64, dstBuffer: u64, dstOffset: u64, size: u64, data: u32)
+    @indirect
+    fn cmd_copy_buffer(fp: u64, commandBuffer: u64, srcBuffer: u64, dstBuffer: u64, regionCount: u32, pRegions: u64)
+    @indirect
+    fn cmd_pipeline_barrier(fp: u64, commandBuffer: u64, srcStageMask: u32, dstStageMask: u32, dependencyFlags: u32, memoryBarrierCount: u32, pMemoryBarriers: u64, bufferMemoryBarrierCount: u32, pBufferMemoryBarriers: u64, imageMemoryBarrierCount: u32, pImageMemoryBarriers: u64)
+    @indirect
+    fn queue_submit(fp: u64, queue: u64, submitCount: u32, pSubmits: u64, fence: u64) -> i32
+    @indirect
+    fn queue_wait_idle(fp: u64, queue: u64) -> i32
+    @indirect
+    fn cmd_pipeline_barrier2(fp: u64, commandBuffer: u64, pDependencyInfo: u64)
+    @indirect
+    fn queue_submit2(fp: u64, queue: u64, submitCount: u32, pSubmits: u64, fence: u64) -> i32
+    @indirect
+    fn create_query_pool(fp: u64, device: u64, pCreateInfo: u64, pAllocator: u64, pQueryPool: u64) -> i32
+    @indirect
+    fn destroy_query_pool(fp: u64, device: u64, queryPool: u64, pAllocator: u64)
+    @indirect
+    fn cmd_reset_query_pool(fp: u64, commandBuffer: u64, queryPool: u64, firstQuery: u32, queryCount: u32)
+    @indirect
+    fn cmd_write_timestamp(fp: u64, commandBuffer: u64, pipelineStage: u32, queryPool: u64, query: u32)
+    @indirect
+    fn get_query_pool_results(fp: u64, device: u64, queryPool: u64, firstQuery: u32, queryCount: u32, dataSize: u64, pData: u64, stride: u64, flags: u32) -> i32
+    @indirect
+    fn get_memory_host_pointer_properties_ext(fp: u64, device: u64, handleType: u32, pHostPointer: u64, pMemoryHostPointerProperties: u64) -> i32
+}
+
+// ============================================================================
+// Raw memory scratch + pointer helpers (only raw-pointer access in the package)
+// ============================================================================
+
+pub struct Scratch {
+    slab: u64,
+    slab_off: u64,
+    slab_cap: u64,
+    owns_slab: bool,
+    overflow: Vec<u64>,
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { slab: 0u64, slab_off: 0u64, slab_cap: 0u64, owns_slab: true, overflow: Vec.new<u64>() }
+}
+
+/// Borrows the context-owned persistent slab without allocating or freeing it.
+pub fn Scratch.shared(slab: u64, slab_cap: u64) -> Scratch {
+    Scratch { slab: slab, slab_off: 0u64, slab_cap: slab_cap, owns_slab: false, overflow: Vec.new<u64>() }
+}
+
+pub fn Scratch.alloc(mut s: Scratch, bytes: u64) -> u64 needs { Platform } {
+    let n = if bytes == 0u64 { 1u64 } else { bytes }
+    let aligned = (n + 15u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    if aligned <= 4096u64 {
+        if s.slab == 0u64 && s.owns_slab {
+            s.slab = Platform.calloc(1u64, 4096u64)
+            s.slab_cap = if s.slab != 0u64 { 4096u64 } else { 0u64 }
+            s.slab_off = 0u64
+        }
+        if s.slab != 0u64 && s.slab_off + aligned <= s.slab_cap {
+            let p = s.slab + s.slab_off
+            s.slab_off = s.slab_off + aligned
+            return p
+        }
+    }
+    let p = Platform.calloc(1u64, n)
+    s.overflow.push(p)
+    p
+}
+
+pub fn Scratch.put<T: std.Copy>(mut s: Scratch, move val: T) -> u64 needs { Platform, std.Unsafe } {
+    let sz = std.mem.size_of<T>()
+    let p = s.alloc(sz)
+    std.ffi.MutPtr.from_raw<T>(p).write(move val)
+    p
+}
+
+pub fn Scratch.put_slice<T: std.Copy>(mut s: Scratch, items: [T]) -> u64 needs { Platform, std.Unsafe } {
+    if items.len() == 0u64 { return 0u64 }
+    let sz = std.mem.size_of<T>()
+    let p = s.alloc(sz * items.len())
+    let mp = std.ffi.MutPtr.from_raw<T>(p)
+    for i in 0u64..items.len() {
+        mp.write_at(i, items[i])
+    }
+    p
+}
+
+pub fn Scratch.put_bytes(mut s: Scratch, data: [u8]) -> u64 needs { Platform } {
+    if data.len() == 0u64 { return 0u64 }
+    let p = s.alloc(data.len())
+    let _ = Platform.memcpy_from(p, data, data.len())
+    p
+}
+
+pub fn Scratch.put_cstr(mut s: Scratch, text: str) -> u64 needs { Platform, std.Unsafe } {
+    let b = std.bytes.of_str(text)
+    let p = s.alloc(b.len() + 1u64)
+    if b.len() > 0u64 {
+        let _ = Platform.memcpy_from(p, b.view_of(), b.len())
+    }
+    std.ffi.MutPtr.from_raw<u8>(p + b.len()).write(0u8)
+    p
+}
+
+pub fn Scratch.free_all(mut s: Scratch) needs { Platform } {
+    if s.slab != 0u64 && s.owns_slab {
+        Platform.free(s.slab)
+    }
+    s.slab = 0u64
+    s.slab_off = 0u64
+    s.slab_cap = 0u64
+    for p in s.overflow {
+        if p != 0u64 { Platform.free(p) }
+    }
+    s.overflow.clear()
+}
+
+pub fn read_u8(p: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(p).read()
+}
+
+pub fn read_u16(p: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(p).read()
+}
+
+pub fn read_u32(p: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read()
+}
+
+pub fn read_i32(p: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(p).read()
+}
+
+pub fn read_u64(p: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(p).read()
+}
+
+pub fn read_u32_at(p: u64, i: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(p).read_at(i)
+}
+
+pub fn read_u64_at(p: u64, i: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(p).read_at(i)
+}
+
+pub fn read_struct<T: std.Copy>(p: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(p).read()
+}
+
+pub fn read_struct_at<T: std.Copy>(p: u64, i: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(p).read_at(i)
+}
+
+pub fn write_u8(p: u64, v: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(p).write(v)
+}
+
+pub fn write_u32(p: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p).write(v)
+}
+
+pub fn write_i32(p: u64, v: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(p).write(v)
+}
+
+pub fn write_u64(p: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(p).write(v)
+}
+
+pub fn write_u64_at(p: u64, i: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(p).write_at(i, v)
+}
+
+pub fn write_struct<T: std.Copy>(p: u64, move v: T) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<T>(p).write(move v)
+}
+
+pub fn struct_at<T: std.Copy>(p: u64, i: u64) -> T needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<T>(p).read_at(i)
+}
+
+pub fn copy_to_ptr(dst: u64, src: [u8]) needs { Platform } {
+    if src.len() > 0u64 {
+        let _ = Platform.memcpy_from(dst, src, src.len())
+    }
+}
+
+pub fn copy_from_ptr(src: u64, mut dst: [u8]) needs { Platform } {
+    if dst.len() > 0u64 {
+        let _ = Platform.memcpy_to(mut dst, src, dst.len())
+    }
+}
+
+pub fn copy_raw(dst: u64, src: u64, n: u64) needs { Platform } {
+    if n > 0u64 {
+        let _ = Platform.memcpy_raw(dst, src, n)
+    }
+}
+
+pub fn cstr_equals(p: u64, name: str) -> bool needs { std.Unsafe } {
+    let i: u64 = 0u64
+    let n = name.len()
+    while i < n {
+        if read_u8(p + i) != name.byte(i) { return false }
+        i += 1u64
+    }
+    read_u8(p + n) == 0u8
+}
+
+pub fn cstr_len(p: u64, max_len: u64) -> u64 needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < max_len {
+        if read_u8(p + i) == 0u8 { return i }
+        i += 1u64
+    }
+    max_len
+}

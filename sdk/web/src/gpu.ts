@@ -15,6 +15,8 @@ const SUPPORTED_SHADERS = new Set([
   "conv3x3_o8",
   "conv1x1",
   "tail_pixshuffle2x",
+  "dwconv_partial",
+  "simple_gate",
 ]);
 
 function u32(v: number): number {
@@ -109,7 +111,7 @@ export class WebGpuSession {
     }
     for (const op of plan.ops) {
       if (!SUPPORTED_SHADERS.has(op.shader)) {
-        throw new Error(`WebGPU backend does not implement shader '${op.shader}' (supported: input_preprocess, conv3x3_o4, conv3x3_o8, conv1x1, tail_pixshuffle2x)`);
+        throw new Error(`WebGPU backend does not implement shader '${op.shader}' (supported: input_preprocess, conv3x3_o4, conv3x3_o8, conv1x1, tail_pixshuffle2x, dwconv_partial, simple_gate)`);
       }
       const maxDim = this.device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
       if (op.gx > maxDim || op.gy > maxDim || op.gz > maxDim) {
@@ -397,7 +399,8 @@ export class WebGpuSession {
       pv[b + 2] = u32(op.src2);
       pv[b + 3] = u32(op.dst);
       pv[b + 4] = u32(op.weight);
-      pv[b + 5] = paramOffset(op.bias);
+      // DWCONV_PARTIAL biases live in the F16_WEIGHTS sub-slab next to its scalar weights.
+      pv[b + 5] = op.shader === "dwconv_partial" ? u32(op.bias) : paramOffset(op.bias);
       pv[b + 6] = paramOffset(op.aux);
       pv[b + 7] = tw >>> 0;
       pv[b + 8] = th >>> 0;

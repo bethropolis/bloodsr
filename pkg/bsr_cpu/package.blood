@@ -7,5 +7,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "bsr_format" }
+        Dep { name: "bsr_plan" }
     ]
 }

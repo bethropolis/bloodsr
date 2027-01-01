@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Fused contiguous 1x1-convolution accumulation chain (SPAN split-concat).
+// Each chain element computes out = w_t * src_t (+ bias on tap 0), with tap t>0
+// accumulating onto the FP16-rounded previous result, matching sequential dispatch
+// semantics exactly. Spec constants: IN_C4, OUT_C4, EPILOGUE_FLAGS = tap count (2..4).
+// Push constants: src0/src1/src2 + aux_ptr carry the four activation sources (aux
+// is an arena BDA only for this shader); weight_ptr points at tap 0's weight slice
+// and subsequent contiguous slices are spaced OUT_C4 * IN_C4 * 32 bytes apart.
+// Dispatch: ceil(W / 16), ceil(H / 8), OUT_C4
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+const uint TAP_COUNT = EPILOGUE_FLAGS;
+
+// Tap-major staging: 4 taps x IN_C4 x 4 input-lane rows.
+shared vec4 s_w[TAP_COUNT * IN_C4 * 4u];
+
+void stage_tap(uint tap, uint oc4, uint out_c4, uint lid) {
+    uint64_t wbase = pc.weight_ptr +
+        (uint64_t(tap) * uint64_t(out_c4) + uint64_t(oc4)) *
+        uint64_t(IN_C4) * 32ul;
+    BufF16Vec4RO wsrc = BufF16Vec4RO(wbase);
+    uint count = IN_C4 * 4u;
+    uint tap_base = tap * IN_C4 * 4u;
+    for (uint e = lid; e < count; e += 128u) {
+        s_w[tap_base + e] = vec4(wsrc.v[e]);
+    }
+}
+
+void accum_tap(BufF16Vec4RO src, uint tap, uint in_base, inout vec4 acc) {
+    uint w_tap = tap * IN_C4 * 4u;
+    for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+        vec4 pin = vec4(src.v[in_base + ic4]);
+        uint wb = w_tap + ic4 * 4u;
+        acc = fma(vec4(pin.x), s_w[wb + 0u], acc);
+        acc = fma(vec4(pin.y), s_w[wb + 1u], acc);
+        acc = fma(vec4(pin.z), s_w[wb + 2u], acc);
+        acc = fma(vec4(pin.w), s_w[wb + 3u], acc);
+    }
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint oc4 = gl_GlobalInvocationID.z;
+    uint out_c4 = OUT_C4;
+    uint lid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    if (oc4 < out_c4 && pc.weight_ptr != 0ul) {
+        stage_tap(0u, oc4, out_c4, lid);
+        if (TAP_COUNT > 1u) stage_tap(1u, oc4, out_c4, lid);
+        if (TAP_COUNT > 2u) stage_tap(2u, oc4, out_c4, lid);
+        if (TAP_COUNT > 3u) stage_tap(3u, oc4, out_c4, lid);
+    }
+    barrier();
+
+    if (x >= pc.width || y >= pc.height || oc4 >= out_c4) return;
+
+    uint in_base = (y * pc.width + x) * IN_C4;
+    uint out_idx = (y * pc.width + x) * OUT_C4 + oc4;
+
+    vec4 acc = vec4(0.0);
+    if (pc.bias_ptr != 0ul) {
+        BufF32Vec4RO bias_buf = BufF32Vec4RO(pc.bias_ptr);
+        acc += bias_buf.v[oc4];
+    }
+
+    accum_tap(BufF16Vec4RO(pc.src0_ptr), 0u, in_base, acc);
+    if (TAP_COUNT > 1u) {
+        acc = vec4(f16vec4(acc));
+        accum_tap(BufF16Vec4RO(pc.src1_ptr), 1u, in_base, acc);
+    }
+    if (TAP_COUNT > 2u) {
+        acc = vec4(f16vec4(acc));
+        accum_tap(BufF16Vec4RO(pc.src2_ptr), 2u, in_base, acc);
+    }
+    if (TAP_COUNT > 3u) {
+        acc = vec4(f16vec4(acc));
+        accum_tap(BufF16Vec4RO(pc.aux_ptr), 3u, in_base, acc);
+    }
+
+    BufF16Vec4WO dst = BufF16Vec4WO(pc.dst_ptr);
+    dst.v[out_idx] = f16vec4(acc);
+}

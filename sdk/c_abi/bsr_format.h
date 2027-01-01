@@ -23,6 +23,7 @@
 #define BSR_CANARY_HEIGHT 8u
 #define BSR_CANARY_OUTPUT_WIDTH 16u
 #define BSR_CANARY_OUTPUT_HEIGHT 16u
+#define BSR_VERSION_2 2u
 #define BSR_FLAG_IN_NORM 1u
 #define BSR_FLAG_OUT_NORM 2u
 #define BSR_FLAG_HAS_WINOGRAD 4u
@@ -42,6 +43,8 @@
 #define BSR_OP_CONV1X1 3u
 #define BSR_OP_CONV3X3_PIXSHUFFLE2X_OUT 4u
 #define BSR_OP_INPUT_PREPROCESS 5u
+#define BSR_OP_DWCONV_PARTIAL 16u
+#define BSR_OP_SIMPLE_GATE 17u
 #define BSR_ACT_NONE 0u
 #define BSR_ACT_PRELU 1u
 #define BSR_ACT_SILU 2u
@@ -56,6 +59,8 @@
 #define BSR_LAYOUT_CONV1X1_O4_I4_4I4O 3u
 #define BSR_LAYOUT_WINOGRAD_F2X2_16_O4_I4_4I4O 4u
 #define BSR_LAYOUT_TAIL_PIXSHUFFLE2X_RGBA 5u
+#define BSR_LAYOUT_DWCONV_PARTIAL_F16 6u
+#define BSR_LAYOUT_VEC_F16 7u
 #define BSR_FEATURE_FP16_STORAGE 1u
 #define BSR_FEATURE_FP16_ARITH 2u
 #define BSR_FEATURE_BDA 4u
@@ -151,7 +156,10 @@
 #define BSR_OP_OFF_INPUT_FMT 48u
 #define BSR_OP_OFF_PAD1 49u
 #define BSR_OP_OFF_RESIDUAL_SCALE 52u
-#define BSR_OP_OFF_RESERVED 56u
+#define BSR_OP_OFF_ACTIVE_C 56u
+#define BSR_OP_OFF_TOTAL_C 58u
+#define BSR_OP_OFF_KERNEL_SIZE 60u
+#define BSR_OP_OFF_PAD2 62u
 
 typedef struct BsrHeader {
     uint8_t magic[4];
@@ -241,7 +249,10 @@ typedef struct OpDesc {
     uint8_t input_fmt;
     uint8_t pad1[3];
     float residual_scale;
-    uint8_t reserved[8];
+    uint16_t active_c;
+    uint16_t total_c;
+    uint16_t kernel_size;
+    uint16_t pad2;
 } OpDesc;
 
 _Static_assert(sizeof(BsrHeader) == 128u, "BsrHeader size mismatch");
@@ -329,6 +340,9 @@ _Static_assert(offsetof(OpDesc, groups) == BSR_OP_OFF_GROUPS, "OpDesc.groups off
 _Static_assert(offsetof(OpDesc, input_fmt) == BSR_OP_OFF_INPUT_FMT, "OpDesc.input_fmt offset mismatch");
 _Static_assert(offsetof(OpDesc, pad1) == BSR_OP_OFF_PAD1, "OpDesc.pad1 offset mismatch");
 _Static_assert(offsetof(OpDesc, residual_scale) == BSR_OP_OFF_RESIDUAL_SCALE, "OpDesc.residual_scale offset mismatch");
-_Static_assert(offsetof(OpDesc, reserved) == BSR_OP_OFF_RESERVED, "OpDesc.reserved offset mismatch");
+_Static_assert(offsetof(OpDesc, active_c) == BSR_OP_OFF_ACTIVE_C, "OpDesc.active_c offset mismatch");
+_Static_assert(offsetof(OpDesc, total_c) == BSR_OP_OFF_TOTAL_C, "OpDesc.total_c offset mismatch");
+_Static_assert(offsetof(OpDesc, kernel_size) == BSR_OP_OFF_KERNEL_SIZE, "OpDesc.kernel_size offset mismatch");
+_Static_assert(offsetof(OpDesc, pad2) == BSR_OP_OFF_PAD2, "OpDesc.pad2 offset mismatch");
 
 #endif /* BLOODSR_BSR_FORMAT_H */

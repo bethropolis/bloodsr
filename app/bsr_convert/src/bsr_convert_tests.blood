@@ -1182,6 +1182,23 @@ test "SPAN 24ch x 5 blocks 4-tap plain folded 3x3 weights converts in o8" {
     assert model.ops[1u64].act_kind == bsr_format.ACT_NONE
 }
 
+test "SPAN 32ch x 4 blocks 4-tap pre-folded plain 3x3 weights converts in direct and o8" {
+    let tensors = make_span_tensors(32u64, 4u64, 4u64, true, 4u64)?
+    assert (bsr_convert.graph.detect_arch(tensors)?) == "span"
+
+    let blob_direct = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_DIRECT)?
+    let model_direct = verify_parsed_canary(blob_direct.view_of(), bsr_format.ARCH_SPAN_V1, 20u16, 6u16)?
+    assert model_direct.ops[1u64].out_c_pad == 32u16
+    assert model_direct.ops[1u64].act_kind == bsr_format.ACT_NONE
+    // 4-tap plain folded model matches the canonical SPAN physical buffer count.
+    assert model_direct.header.num_phys_buffers == 6u16
+
+    let blob_o8 = convert_with_canary(tensors, "span", bsr_convert.graph.MODE_O8)?
+    let model_o8 = verify_parsed_canary(blob_o8.view_of(), bsr_format.ARCH_SPAN_V1, 20u16, 6u16)?
+    assert model_o8.ops[1u64].out_c_pad == 32u16
+    assert model_o8.ops[2u64].opcode == bsr_format.OP_CONV3X3_DIRECT
+}
+
 test "SPAN 24ch x 3 blocks 3-tap and 32ch x 4 blocks no-conv_cat paths convert" {
     let tensors3 = make_span_tensors(24u64, 3u64, 3u64, false, 2u64)?
     let blob3 = convert_with_canary(tensors3, "span", bsr_convert.graph.MODE_O8)?
@@ -1431,4 +1448,44 @@ test "SPAN/Compact reject o8 on num_feat not divisible by 8 with clear errors" {
     }
     assert tap_msg.contains("5 skip taps")
     assert tap_msg.contains("2, 3 or 4")
+}
+
+test "synthetic .bsr v2 fixture parses, plans and runs CPU canary" {
+  provide { std.sys.SystemFs } {
+    let blob = std.sys.Fs.read("tools/bsr_convert/fixtures/bsr_v2_synthetic.bsr")?
+    let model = bsr_format.parse_model(blob.view_of())?
+    assert model.header.version == 2u16
+    assert model.header.num_ops == 5u16
+    assert model.header.num_phys_buffers == 2u16
+    assert model.ops[2u64].opcode == bsr_format.OP_DWCONV_PARTIAL
+    assert model.ops[2u64].kernel_size == 7u16
+    assert model.ops[2u64].active_c == 16u16
+    assert model.ops[2u64].total_c == 32u16
+    assert model.ops[2u64].alpha == 24.0f32
+    assert model.ops[3u64].opcode == bsr_format.OP_SIMPLE_GATE
+    assert model.ops[3u64].in_c_pad == 32u16
+    assert model.ops[3u64].out_c_pad == 16u16
+
+    let canary = bsr_plan.get_driver_canary_parsed(blob.view_of(), model)?
+    let rgb = bsr_convert.writer.canary_input_rgb(canary.input_rgba8.view_of())
+    let cpu_out = bsr_cpu.run_rgba8(model, blob.view_of(), rgb.view_of(), 8u32, 8u32)?
+    assert cpu_out.len() == 1024u64
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        assert cpu_out[k] == canary.expected_rgba8[k]
+        k += 1u64
+    }
+
+    let cfg = bsr_plan.BloodsrConfig { backend: .Cpu, precision: .F16 }
+    let sch = bsr_plan.plan_dispatch(model, cfg, 8u32, 8u32)?
+    assert sch.ops.len() == 5u64
+    assert sch.ops[2u64].in_c4 == 8u32
+    assert sch.ops[2u64].out_c4 == 4u32
+    assert sch.ops[2u64].act_kind == 7u32
+    assert sch.ops[2u64].alpha_bits == std.f32.to_bits(24.0f32)
+    assert sch.ops[2u64].group_z == 8u32
+    assert sch.ops[3u64].in_c4 == 8u32
+    assert sch.ops[3u64].out_c4 == 4u32
+    assert sch.ops[3u64].group_z == 4u32
+  }
 }

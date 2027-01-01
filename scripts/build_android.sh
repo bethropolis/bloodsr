@@ -19,9 +19,9 @@ esac
 TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST/bin"
 STRIP="$TOOLCHAIN/llvm-strip"
 
-echo "[1/2] Building Blood CLI (with C Vulkan shim via FFI manifest) for android-arm64..."
-# Blood compiles pkg/bsr_vk_ffi/csrc/vk_shim.c + jni_bridge.c + cabi_shim.c automatically through
-# the package.blood Ffi Link manifest, using the NDK discovered via ANDROID_NDK_HOME.
+echo "[1/2] Building Blood CLI (pure-Blood pkg/bsr_vk HAL + tiny glue.c) for android-arm64..."
+# Blood compiles pkg/bsr_vk/csrc/glue.c automatically through the package.blood Ffi Link
+# manifest, using the NDK discovered via ANDROID_NDK_HOME.
 blood build bloodsr_cli.main --release --target android-arm64 -o "$OUT_DIR/bloodsr_cli"
 
 echo "[2/2] Stripping & measuring size (aspirational target: < 1,048,576 bytes)..."

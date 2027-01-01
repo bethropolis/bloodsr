@@ -13,16 +13,43 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer BufF16Vec4 {
     f16vec4 v[];
 };
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BufWeightF16Mat4 {
+// Read-only / write-only activation views enable restrict-based L1 read caching and
+// let compilers avoid read-after-write hazards on destination tensors.
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly restrict buffer BufF16Vec4RO {
+    f16vec4 v[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly restrict buffer BufF16Vec4WO {
+    f16vec4 v[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly restrict buffer BufWeightF16Mat4 {
     // One 4x4 FP16 block = 4 rows of f16vec4 (one row per input channel lane, 4 output channels)
     f16vec4 row[4];
 };
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BufF32Vec4 {
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BufF32Vec4 {
     vec4 v[];
 };
 
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly restrict buffer BufF32Vec4RO {
+    vec4 v[];
+};
+
+// Scalar FP16 tensor views (.bsr v2 DWCONV_PARTIAL weights/bias).
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly restrict buffer BufF16 {
+    float16_t v[];
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer BufU32 {
+    uint v[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly restrict buffer BufU32RO {
+    uint v[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly restrict buffer BufU32WO {
     uint v[];
 };
 
@@ -58,7 +85,7 @@ const uint EPI_ADD_NEAREST2X_INPUT = 8u;
 
 vec4 apply_activation(vec4 x, uint oc4_idx) {
     if (ACT_KIND == ACT_PRELU) {
-        BufF32Vec4 slopes = BufF32Vec4(pc.aux_ptr);
+        BufF32Vec4RO slopes = BufF32Vec4RO(pc.aux_ptr);
         vec4 s = slopes.v[oc4_idx];
         return mix(x * s, x, greaterThanEqual(x, vec4(0.0)));
     } else if (ACT_KIND == ACT_SILU) {

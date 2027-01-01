@@ -8,22 +8,107 @@
 // Dispatch: ceil(W / 16), ceil(H / 16), OUT_C4 / 2
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer BufWeightO8Mat {
-    // 4_in x 8_out f16 block = 4 rows of 8 half = 8 f16vec4:
-    // row[2*in_lane] = out 0..3, row[2*in_lane+1] = out 4..7
-    f16vec4 row[8];
-};
+shared vec4 s_w[9u * 8u * 8u];
+
+void accum_shared4(
+    vec4 p00, vec4 p01, vec4 p10, vec4 p11, uint wi,
+    inout vec4 a00, inout vec4 a01, inout vec4 a10, inout vec4 a11,
+    inout vec4 b00, inout vec4 b01, inout vec4 b10, inout vec4 b11
+) {
+    vec4 w0 = s_w[wi + 0u];
+    vec4 w1 = s_w[wi + 1u];
+    a00 = fma(vec4(p00.x), w0, a00);
+    b00 = fma(vec4(p00.x), w1, b00);
+    a01 = fma(vec4(p01.x), w0, a01);
+    b01 = fma(vec4(p01.x), w1, b01);
+    a10 = fma(vec4(p10.x), w0, a10);
+    b10 = fma(vec4(p10.x), w1, b10);
+    a11 = fma(vec4(p11.x), w0, a11);
+    b11 = fma(vec4(p11.x), w1, b11);
+
+    w0 = s_w[wi + 2u];
+    w1 = s_w[wi + 3u];
+    a00 = fma(vec4(p00.y), w0, a00);
+    b00 = fma(vec4(p00.y), w1, b00);
+    a01 = fma(vec4(p01.y), w0, a01);
+    b01 = fma(vec4(p01.y), w1, b01);
+    a10 = fma(vec4(p10.y), w0, a10);
+    b10 = fma(vec4(p10.y), w1, b10);
+    a11 = fma(vec4(p11.y), w0, a11);
+    b11 = fma(vec4(p11.y), w1, b11);
+
+    w0 = s_w[wi + 4u];
+    w1 = s_w[wi + 5u];
+    a00 = fma(vec4(p00.z), w0, a00);
+    b00 = fma(vec4(p00.z), w1, b00);
+    a01 = fma(vec4(p01.z), w0, a01);
+    b01 = fma(vec4(p01.z), w1, b01);
+    a10 = fma(vec4(p10.z), w0, a10);
+    b10 = fma(vec4(p10.z), w1, b10);
+    a11 = fma(vec4(p11.z), w0, a11);
+    b11 = fma(vec4(p11.z), w1, b11);
+
+    w0 = s_w[wi + 6u];
+    w1 = s_w[wi + 7u];
+    a00 = fma(vec4(p00.w), w0, a00);
+    b00 = fma(vec4(p00.w), w1, b00);
+    a01 = fma(vec4(p01.w), w0, a01);
+    b01 = fma(vec4(p01.w), w1, b01);
+    a10 = fma(vec4(p10.w), w0, a10);
+    b10 = fma(vec4(p10.w), w1, b10);
+    a11 = fma(vec4(p11.w), w0, a11);
+    b11 = fma(vec4(p11.w), w1, b11);
+}
+
+void store_pair(
+    vec4 pa, vec4 pb, uint px, uint py, uint oc4a, uint oc4b, uint out_c4,
+    float alpha, BufF16Vec4WO dst
+) {
+    if (px >= pc.width || py >= pc.height) return;
+    uint base = (py * pc.width + px) * out_c4 + oc4a;
+    vec4 v0 = apply_activation(pa, oc4a);
+    vec4 v1 = apply_activation(pb, oc4b);
+    if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
+        vec4 s0 = vec4(src1.v[base]);
+        vec4 s1 = vec4(src1.v[base + 1u]);
+        vec4 m0 = (vec4(1.0) / (vec4(1.0) + exp(-v0))) + vec4(alpha);
+        vec4 m1 = (vec4(1.0) / (vec4(1.0) + exp(-v1))) + vec4(alpha);
+        v0 = (v0 + s0) * m0;
+        v1 = (v1 + s1) * m1;
+    } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
+        v0 += vec4(src1.v[base]);
+        v1 += vec4(src1.v[base + 1u]);
+    }
+    dst.v[base] = f16vec4(v0);
+    dst.v[base + 1u] = f16vec4(v1);
+}
 
 void main() {
     uint ox0 = gl_GlobalInvocationID.x * 2u;
     uint oy0 = gl_GlobalInvocationID.y * 2u;
     uint oc8 = gl_GlobalInvocationID.z;
     uint out_c4 = OUT_C4;
+    uint lid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+
+    uint64_t w_base = pc.weight_ptr + uint64_t(oc8) * uint64_t(9u * IN_C4) * 64ul;
+    if (IN_C4 <= 8u) {
+        if (oc8 < out_c4 / 2u && pc.weight_ptr != 0ul) {
+            BufF16Vec4RO wsrc = BufF16Vec4RO(w_base);
+            uint count = 9u * IN_C4 * 8u;
+            for (uint e = lid; e < count; e += 64u) {
+                s_w[e] = vec4(wsrc.v[e]);
+            }
+        }
+        barrier();
+    }
+
     if (ox0 >= pc.width || oy0 >= pc.height || oc8 >= out_c4 / 2u) return;
 
-    BufF16Vec4 src0 = BufF16Vec4(pc.src0_ptr);
-    BufF16Vec4 dst  = BufF16Vec4(pc.dst_ptr);
-    BufF32Vec4 bias_buf = BufF32Vec4(pc.bias_ptr);
+    BufF16Vec4RO src0 = BufF16Vec4RO(pc.src0_ptr);
+    BufF16Vec4WO dst  = BufF16Vec4WO(pc.dst_ptr);
+    BufF32Vec4RO bias_buf = BufF32Vec4RO(pc.bias_ptr);
 
     uint oc4a = oc8 * 2u;
     uint oc4b = oc4a + 1u;
@@ -33,116 +118,144 @@ void main() {
     vec4 a00 = ba, a01 = ba, a10 = ba, a11 = ba;
     vec4 b00 = bb, b01 = bb, b10 = bb, b11 = bb;
 
-    uint64_t w_base = pc.weight_ptr + uint64_t(oc8) * uint64_t(9u * IN_C4) * 64ul;
     int W = int(pc.width);
     int H = int(pc.height);
 
-    for (uint ky = 0u; ky < 3u; ++ky) {
-        int iy0 = int(oy0) + int(ky) - 1;
-        int iy1 = iy0 + 1;
-        bool y0_ok = (iy0 >= 0 && iy0 < H);
-        bool y1_ok = (iy1 >= 0 && iy1 < H);
-        for (uint kx = 0u; kx < 3u; ++kx) {
-            int ix0 = int(ox0) + int(kx) - 1;
-            int ix1 = ix0 + 1;
-            bool x0_ok = (ix0 >= 0 && ix0 < W);
-            bool x1_ok = (ix1 >= 0 && ix1 < W);
-
+    if (IN_C4 <= 8u) {
+        bool interior = (ox0 >= 1u && ox0 + 2u < pc.width && oy0 >= 1u && oy0 + 2u < pc.height);
+        if (interior) {
+            // Reuse the 4 horizontal inputs per row across the three kx taps
+            // (8 loads per ky/ic4 instead of 12).
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                int iy0 = int(oy0) + int(ky) - 1;
+                int iy1 = iy0 + 1;
+                uint idx0 = (uint(iy0) * pc.width + (ox0 - 1u)) * IN_C4;
+                uint idx1 = (uint(iy1) * pc.width + (ox0 - 1u)) * IN_C4;
+                uint wi_ky = (ky * 3u) * IN_C4 * 8u;
+                for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                    vec4 r0x0 = vec4(src0.v[idx0 + ic4]);
+                    vec4 r0x1 = vec4(src0.v[idx0 + IN_C4 + ic4]);
+                    vec4 r0x2 = vec4(src0.v[idx0 + 2u * IN_C4 + ic4]);
+                    vec4 r0x3 = vec4(src0.v[idx0 + 3u * IN_C4 + ic4]);
+                    vec4 r1x0 = vec4(src0.v[idx1 + ic4]);
+                    vec4 r1x1 = vec4(src0.v[idx1 + IN_C4 + ic4]);
+                    vec4 r1x2 = vec4(src0.v[idx1 + 2u * IN_C4 + ic4]);
+                    vec4 r1x3 = vec4(src0.v[idx1 + 3u * IN_C4 + ic4]);
+                    uint wi = wi_ky + ic4 * 8u;
+                    accum_shared4(r0x0, r0x1, r1x0, r1x1, wi,
+                        a00, a01, a10, a11, b00, b01, b10, b11);
+                    accum_shared4(r0x1, r0x2, r1x1, r1x2, wi + IN_C4 * 8u,
+                        a00, a01, a10, a11, b00, b01, b10, b11);
+                    accum_shared4(r0x2, r0x3, r1x2, r1x3, wi + 2u * IN_C4 * 8u,
+                        a00, a01, a10, a11, b00, b01, b10, b11);
+                }
+            }
+        } else {
+            for (uint ky = 0u; ky < 3u; ++ky) {
+                int iy0 = int(oy0) + int(ky) - 1;
+                int iy1 = iy0 + 1;
+                bool y0_ok = (iy0 >= 0 && iy0 < H);
+                bool y1_ok = (iy1 >= 0 && iy1 < H);
+                uint row0_base = uint(max(iy0, 0)) * pc.width;
+                uint row1_base = uint(max(iy1, 0)) * pc.width;
+                for (uint kx = 0u; kx < 3u; ++kx) {
+                    int ix0 = int(ox0) + int(kx) - 1;
+                    int ix1 = ix0 + 1;
+                    bool x0_ok = (ix0 >= 0 && ix0 < W);
+                    bool x1_ok = (ix1 >= 0 && ix1 < W);
+                    uint idx00 = (row0_base + uint(max(ix0, 0))) * IN_C4;
+                    uint idx01 = (row0_base + uint(max(ix1, 0))) * IN_C4;
+                    uint idx10 = (row1_base + uint(max(ix0, 0))) * IN_C4;
+                    uint idx11 = (row1_base + uint(max(ix1, 0))) * IN_C4;
+                    uint wi0 = ((ky * 3u + kx) * IN_C4) * 8u;
+                    for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                        vec4 p00 = (y0_ok && x0_ok) ? vec4(src0.v[idx00 + ic4]) : vec4(0.0);
+                        vec4 p01 = (y0_ok && x1_ok) ? vec4(src0.v[idx01 + ic4]) : vec4(0.0);
+                        vec4 p10 = (y1_ok && x0_ok) ? vec4(src0.v[idx10 + ic4]) : vec4(0.0);
+                        vec4 p11 = (y1_ok && x1_ok) ? vec4(src0.v[idx11 + ic4]) : vec4(0.0);
+                        accum_shared4(p00, p01, p10, p11, wi0 + ic4 * 8u,
+                            a00, a01, a10, a11, b00, b01, b10, b11);
+                    }
+                }
+            }
+        }
+    } else {
+        BufF16Vec4RO wsrc = BufF16Vec4RO(w_base);
+        for (uint ky = 0u; ky < 3u; ++ky) {
+            int iy0 = int(oy0) + int(ky) - 1;
+            int iy1 = iy0 + 1;
+            bool y0_ok = (iy0 >= 0 && iy0 < H);
+            bool y1_ok = (iy1 >= 0 && iy1 < H);
             uint row0_base = uint(max(iy0, 0)) * pc.width;
             uint row1_base = uint(max(iy1, 0)) * pc.width;
-            uint idx00 = (row0_base + uint(max(ix0, 0))) * IN_C4;
-            uint idx01 = (row0_base + uint(max(ix1, 0))) * IN_C4;
-            uint idx10 = (row1_base + uint(max(ix0, 0))) * IN_C4;
-            uint idx11 = (row1_base + uint(max(ix1, 0))) * IN_C4;
+            for (uint kx = 0u; kx < 3u; ++kx) {
+                int ix0 = int(ox0) + int(kx) - 1;
+                int ix1 = ix0 + 1;
+                bool x0_ok = (ix0 >= 0 && ix0 < W);
+                bool x1_ok = (ix1 >= 0 && ix1 < W);
+                uint idx00 = (row0_base + uint(max(ix0, 0))) * IN_C4;
+                uint idx01 = (row0_base + uint(max(ix1, 0))) * IN_C4;
+                uint idx10 = (row1_base + uint(max(ix0, 0))) * IN_C4;
+                uint idx11 = (row1_base + uint(max(ix1, 0))) * IN_C4;
+                uint w_khw = (ky * 3u + kx) * IN_C4 * 8u;
+                for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                    vec4 p00 = (y0_ok && x0_ok) ? vec4(src0.v[idx00 + ic4]) : vec4(0.0);
+                    vec4 p01 = (y0_ok && x1_ok) ? vec4(src0.v[idx01 + ic4]) : vec4(0.0);
+                    vec4 p10 = (y1_ok && x0_ok) ? vec4(src0.v[idx10 + ic4]) : vec4(0.0);
+                    vec4 p11 = (y1_ok && x1_ok) ? vec4(src0.v[idx11 + ic4]) : vec4(0.0);
 
-            uint64_t w_khw = w_base + uint64_t((ky * 3u + kx) * IN_C4) * 64ul;
+                    uint we = w_khw + ic4 * 8u;
+                    vec4 w0 = vec4(wsrc.v[we + 0u]);
+                    vec4 w1 = vec4(wsrc.v[we + 1u]);
+                    a00 = fma(vec4(p00.x), w0, a00);
+                    b00 = fma(vec4(p00.x), w1, b00);
+                    a01 = fma(vec4(p01.x), w0, a01);
+                    b01 = fma(vec4(p01.x), w1, b01);
+                    a10 = fma(vec4(p10.x), w0, a10);
+                    b10 = fma(vec4(p10.x), w1, b10);
+                    a11 = fma(vec4(p11.x), w0, a11);
+                    b11 = fma(vec4(p11.x), w1, b11);
 
-            for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
-                vec4 p00 = (y0_ok && x0_ok) ? vec4(src0.v[idx00 + ic4]) : vec4(0.0);
-                vec4 p01 = (y0_ok && x1_ok) ? vec4(src0.v[idx01 + ic4]) : vec4(0.0);
-                vec4 p10 = (y1_ok && x0_ok) ? vec4(src0.v[idx10 + ic4]) : vec4(0.0);
-                vec4 p11 = (y1_ok && x1_ok) ? vec4(src0.v[idx11 + ic4]) : vec4(0.0);
+                    w0 = vec4(wsrc.v[we + 2u]);
+                    w1 = vec4(wsrc.v[we + 3u]);
+                    a00 = fma(vec4(p00.y), w0, a00);
+                    b00 = fma(vec4(p00.y), w1, b00);
+                    a01 = fma(vec4(p01.y), w0, a01);
+                    b01 = fma(vec4(p01.y), w1, b01);
+                    a10 = fma(vec4(p10.y), w0, a10);
+                    b10 = fma(vec4(p10.y), w1, b10);
+                    a11 = fma(vec4(p11.y), w0, a11);
+                    b11 = fma(vec4(p11.y), w1, b11);
 
-                BufWeightO8Mat wblk = BufWeightO8Mat(w_khw + uint64_t(ic4) * 64ul);
-                vec4 w0a = vec4(wblk.row[0]);
-                vec4 w0b = vec4(wblk.row[1]);
-                vec4 w1a = vec4(wblk.row[2]);
-                vec4 w1b = vec4(wblk.row[3]);
-                vec4 w2a = vec4(wblk.row[4]);
-                vec4 w2b = vec4(wblk.row[5]);
-                vec4 w3a = vec4(wblk.row[6]);
-                vec4 w3b = vec4(wblk.row[7]);
+                    w0 = vec4(wsrc.v[we + 4u]);
+                    w1 = vec4(wsrc.v[we + 5u]);
+                    a00 = fma(vec4(p00.z), w0, a00);
+                    b00 = fma(vec4(p00.z), w1, b00);
+                    a01 = fma(vec4(p01.z), w0, a01);
+                    b01 = fma(vec4(p01.z), w1, b01);
+                    a10 = fma(vec4(p10.z), w0, a10);
+                    b10 = fma(vec4(p10.z), w1, b10);
+                    a11 = fma(vec4(p11.z), w0, a11);
+                    b11 = fma(vec4(p11.z), w1, b11);
 
-                a00 = fma(vec4(p00.x), w0a, a00);
-                a00 = fma(vec4(p00.y), w1a, a00);
-                a00 = fma(vec4(p00.z), w2a, a00);
-                a00 = fma(vec4(p00.w), w3a, a00);
-                b00 = fma(vec4(p00.x), w0b, b00);
-                b00 = fma(vec4(p00.y), w1b, b00);
-                b00 = fma(vec4(p00.z), w2b, b00);
-                b00 = fma(vec4(p00.w), w3b, b00);
-
-                a01 = fma(vec4(p01.x), w0a, a01);
-                a01 = fma(vec4(p01.y), w1a, a01);
-                a01 = fma(vec4(p01.z), w2a, a01);
-                a01 = fma(vec4(p01.w), w3a, a01);
-                b01 = fma(vec4(p01.x), w0b, b01);
-                b01 = fma(vec4(p01.y), w1b, b01);
-                b01 = fma(vec4(p01.z), w2b, b01);
-                b01 = fma(vec4(p01.w), w3b, b01);
-
-                a10 = fma(vec4(p10.x), w0a, a10);
-                a10 = fma(vec4(p10.y), w1a, a10);
-                a10 = fma(vec4(p10.z), w2a, a10);
-                a10 = fma(vec4(p10.w), w3a, a10);
-                b10 = fma(vec4(p10.x), w0b, b10);
-                b10 = fma(vec4(p10.y), w1b, b10);
-                b10 = fma(vec4(p10.z), w2b, b10);
-                b10 = fma(vec4(p10.w), w3b, b10);
-
-                a11 = fma(vec4(p11.x), w0a, a11);
-                a11 = fma(vec4(p11.y), w1a, a11);
-                a11 = fma(vec4(p11.z), w2a, a11);
-                a11 = fma(vec4(p11.w), w3a, a11);
-                b11 = fma(vec4(p11.x), w0b, b11);
-                b11 = fma(vec4(p11.y), w1b, b11);
-                b11 = fma(vec4(p11.z), w2b, b11);
-                b11 = fma(vec4(p11.w), w3b, b11);
+                    w0 = vec4(wsrc.v[we + 6u]);
+                    w1 = vec4(wsrc.v[we + 7u]);
+                    a00 = fma(vec4(p00.w), w0, a00);
+                    b00 = fma(vec4(p00.w), w1, b00);
+                    a01 = fma(vec4(p01.w), w0, a01);
+                    b01 = fma(vec4(p01.w), w1, b01);
+                    a10 = fma(vec4(p10.w), w0, a10);
+                    b10 = fma(vec4(p10.w), w1, b10);
+                    a11 = fma(vec4(p11.w), w0, a11);
+                    b11 = fma(vec4(p11.w), w1, b11);
+                }
             }
         }
     }
 
-    vec4 va[4] = vec4[4](a00, a01, a10, a11);
-    vec4 vb[4] = vec4[4](b00, b01, b10, b11);
-    uvec2 coords[4] = uvec2[4](
-        uvec2(ox0,      oy0),
-        uvec2(ox0 + 1u, oy0),
-        uvec2(ox0,      oy0 + 1u),
-        uvec2(ox0 + 1u, oy0 + 1u)
-    );
     float alpha = uintBitsToFloat(ALPHA_BITS);
-
-    for (uint i = 0u; i < 4u; ++i) {
-        uint px = coords[i].x;
-        uint py = coords[i].y;
-        if (px >= pc.width || py >= pc.height) continue;
-        uint base = (py * pc.width + px) * out_c4 + oc4a;
-        vec4 v0 = apply_activation(va[i], oc4a);
-        vec4 v1 = apply_activation(vb[i], oc4b);
-        if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
-            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
-            vec4 s0 = vec4(src1.v[base]);
-            vec4 s1 = vec4(src1.v[base + 1u]);
-            vec4 m0 = (vec4(1.0) / (vec4(1.0) + exp(-v0))) + vec4(alpha);
-            vec4 m1 = (vec4(1.0) / (vec4(1.0) + exp(-v1))) + vec4(alpha);
-            v0 = (v0 + s0) * m0;
-            v1 = (v1 + s1) * m1;
-        } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
-            BufF16Vec4 src1 = BufF16Vec4(pc.src1_ptr);
-            v0 += vec4(src1.v[base]);
-            v1 += vec4(src1.v[base + 1u]);
-        }
-        dst.v[base] = f16vec4(v0);
-        dst.v[base + 1u] = f16vec4(v1);
-    }
+    store_pair(a00, b00, ox0, oy0, oc4a, oc4b, out_c4, alpha, dst);
+    store_pair(a01, b01, ox0 + 1u, oy0, oc4a, oc4b, out_c4, alpha, dst);
+    store_pair(a10, b10, ox0, oy0 + 1u, oc4a, oc4b, out_c4, alpha, dst);
+    store_pair(a11, b11, ox0 + 1u, oy0 + 1u, oc4a, oc4b, out_c4, alpha, dst);
 }

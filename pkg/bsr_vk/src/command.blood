@@ -1,0 +1,778 @@
+namespace bsr_vk
+
+// Command-buffer recording, explicit synchronization, scheduling, and smoke test.
+// ContextState owns two independent command-buffer/fence slots so callers can
+// overlap staging uploads with GPU execution; execute_schedule uses slot 0.
+
+pub fn cmd_slot_count_raw() -> u32 {
+    CMD_SLOT_COUNT
+}
+
+priv fn legacy_access(a: u64) -> u32 {
+    let r: u32 = (a & 0xFFFF_FFFFu64).to_u32()
+    if (a & VK_ACCESS_2_SHADER_STORAGE_READ_BIT) != 0u64 { r = r | VK_ACCESS_SHADER_READ_BIT }
+    if (a & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) != 0u64 { r = r | VK_ACCESS_SHADER_WRITE_BIT }
+    if (a & VK_ACCESS_2_TRANSFER_READ_BIT) != 0u64 { r = r | VK_ACCESS_TRANSFER_READ_BIT }
+    if (a & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0u64 { r = r | VK_ACCESS_TRANSFER_WRITE_BIT }
+    if (a & VK_ACCESS_2_HOST_READ_BIT) != 0u64 { r = r | VK_ACCESS_HOST_READ_BIT }
+    if (a & VK_ACCESS_2_HOST_WRITE_BIT) != 0u64 { r = r | VK_ACCESS_HOST_WRITE_BIT }
+    r
+}
+
+priv fn emit_barrier_state(
+    st: ContextState,
+    mut s: Scratch,
+    cmd: u64,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64,
+) -> i32 needs { Platform, std.Unsafe } {
+    let d = st.ddisp
+    if st.caps.has_sync2 != 0u8 {
+        let mb2_ptr = s.put(VkMemoryBarrier2 {
+            srcStageMask: src_stage,
+            srcAccessMask: src_access,
+            dstStageMask: dst_stage,
+            dstAccessMask: dst_access,
+        })
+        let dep_ptr = s.put(VkDependencyInfo {
+            memoryBarrierCount: 1u32,
+            pMemoryBarriers: mb2_ptr,
+        })
+        if st.sync2_use_khr {
+            Platform.cmd_pipeline_barrier2(d.cmd_pipeline_barrier2_khr, cmd, dep_ptr)
+        } else {
+            Platform.cmd_pipeline_barrier2(d.cmd_pipeline_barrier2, cmd, dep_ptr)
+        }
+    } else {
+        let mb_ptr = s.put(VkMemoryBarrier {
+            srcAccessMask: legacy_access(src_access),
+            dstAccessMask: legacy_access(dst_access),
+        })
+        Platform.cmd_pipeline_barrier(
+            d.cmd_pipeline_barrier, cmd,
+            (src_stage & 0xFFFF_FFFFu64).to_u32(),
+            (dst_stage & 0xFFFF_FFFFu64).to_u32(),
+            0u32, 1u32, mb_ptr, 0u32, 0u64, 0u32, 0u64)
+    }
+    BSR_VK_OK
+}
+
+pub fn cmd_begin_raw(ctx: Context, slot: u32) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        if st.device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        let idx = slot.to_u64()
+        if st.slots[idx].recording || (st.slots[idx].has_recorded && !st.slots[idx].submitted) {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        if st.slots[idx].submitted {
+            let fence_ptr = s.put(st.slots[idx].fence)
+            let wr = Platform.wait_for_fences(
+                st.ddisp.wait_for_fences, st.device, 1u32, fence_ptr, VK_TRUE, 0u64)
+            if wr == VK_TIMEOUT {
+                set_error(BSR_VK_ERR_BUSY)
+                return BSR_VK_ERR_BUSY
+            }
+            if wr != VK_SUCCESS {
+                set_error(BSR_VK_ERR_SUBMIT)
+                return BSR_VK_ERR_SUBMIT
+            }
+            st.slots[idx].submitted = false
+        }
+        if Platform.reset_command_buffer(
+            st.ddisp.reset_command_buffer, st.slots[idx].cmd, 0u32) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        let bi_ptr = s.put(VkCommandBufferBeginInfo {
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        })
+        if Platform.begin_command_buffer(
+            st.ddisp.begin_command_buffer, st.slots[idx].cmd, bi_ptr) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        st.slots[idx].recording = true
+        st.slots[idx].has_recorded = true
+        st.slots[idx].bound_pipeline = 0u64
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_end_raw(ctx: Context, slot: u32) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        if Platform.end_command_buffer(st.ddisp.end_command_buffer, st.slots[idx].cmd) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        st.slots[idx].recording = false
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_bind_pipeline_raw(ctx: Context, slot: u32, pipe: Pipeline) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let vkpipe = pipeline_vk_handle_by_raw(pipe.raw)
+    if vkpipe == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        Platform.cmd_bind_pipeline(
+            st.ddisp.cmd_bind_pipeline, st.slots[idx].cmd,
+            VK_PIPELINE_BIND_POINT_COMPUTE, vkpipe)
+        st.slots[idx].bound_pipeline = vkpipe
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_push_constants_raw(
+    ctx: Context,
+    slot: u32,
+    offset: u32,
+    data: [u8],
+) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT || data.len() == 0u64 || data.len() > 128u64 ||
+       (data.len() % 4u64) != 0u64 || (offset % 4u32) != 0u32 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        let off64 = offset.to_u64()
+        let total = st.push_constants_size.to_u64()
+        if off64 > total || data.len() > total - off64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        let ptr = s.put_bytes(data)
+        Platform.cmd_push_constants(
+            st.ddisp.cmd_push_constants, st.slots[idx].cmd, st.pipeline_layout,
+            VK_SHADER_STAGE_COMPUTE_BIT, offset, data.len().to_u32(), ptr)
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_dispatch_raw(
+    ctx: Context,
+    slot: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT || gx == 0u32 || gy == 0u32 || gz == 0u32 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording || st.slots[idx].bound_pipeline == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        Platform.cmd_dispatch(st.ddisp.cmd_dispatch, st.slots[idx].cmd, gx, gy, gz)
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_barrier_raw(
+    ctx: Context,
+    slot: u32,
+    src_stage: u64,
+    src_access: u64,
+    dst_stage: u64,
+    dst_access: u64,
+) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        emit_barrier_state(
+            st, mut s, st.slots[idx].cmd,
+            src_stage, src_access, dst_stage, dst_access)
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_fill_buffer_raw(ctx: Context, slot: u32, view: BufferView, data: u32) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT || view.byte_size == 0u64 ||
+       (view.byte_offset % 4u64) != 0u64 || (view.byte_size % 4u64) != 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let st_opt = buffer_get_state(view.buffer)
+    let .Some(bs) = st_opt else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if view.byte_offset > bs.byte_size || view.byte_size > bs.byte_size - view.byte_offset {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let vkbuf = bs.buffer
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        Platform.cmd_fill_buffer(
+            st.ddisp.cmd_fill_buffer, st.slots[idx].cmd,
+            vkbuf, view.byte_offset, view.byte_size, data)
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_copy_buffer_raw(
+    ctx: Context,
+    slot: u32,
+    dst: BufferView,
+    src: BufferView,
+    size: u64,
+) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT || size == 0u64 || (size % 4u64) != 0u64 ||
+       (dst.byte_offset % 4u64) != 0u64 || (src.byte_offset % 4u64) != 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let ds_opt = buffer_get_state(dst.buffer)
+    let .Some(ds) = ds_opt else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let ss_opt = buffer_get_state(src.buffer)
+    let .Some(ss) = ss_opt else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if dst.byte_offset > ds.byte_size || dst.byte_size > ds.byte_size - dst.byte_offset ||
+       src.byte_offset > ss.byte_size || src.byte_size > ss.byte_size - src.byte_offset ||
+       size > dst.byte_size || size > src.byte_size {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || !st.slots[idx].recording {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        let region_ptr = s.put(VkBufferCopy {
+            srcOffset: src.byte_offset,
+            dstOffset: dst.byte_offset,
+            size: size,
+        })
+        Platform.cmd_copy_buffer(
+            st.ddisp.cmd_copy_buffer, st.slots[idx].cmd,
+            ss.buffer, ds.buffer, 1u32, region_ptr)
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_submit_raw(ctx: Context, slot: u32, wait: bool) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 || st.slots[idx].recording || !st.slots[idx].has_recorded {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        let cmd = st.slots[idx].cmd
+        let fence = st.slots[idx].fence
+        let fence_ptr = s.put(fence)
+        if Platform.reset_fences(st.ddisp.reset_fences, st.device, 1u32, fence_ptr) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        let vr: i32 = 0i32
+        if st.caps.has_sync2 != 0u8 {
+            let cbsi_ptr = s.put(VkCommandBufferSubmitInfo { commandBuffer: cmd })
+            let si2_ptr = s.put(VkSubmitInfo2 {
+                commandBufferInfoCount: 1u32,
+                pCommandBufferInfos: cbsi_ptr,
+            })
+            if st.sync2_use_khr {
+                vr = Platform.queue_submit2(st.ddisp.queue_submit2_khr, st.queue, 1u32, si2_ptr, fence)
+            } else {
+                vr = Platform.queue_submit2(st.ddisp.queue_submit2, st.queue, 1u32, si2_ptr, fence)
+            }
+        } else {
+            let cmd_slot = s.put(cmd)
+            let si_ptr = s.put(VkSubmitInfo {
+                commandBufferCount: 1u32,
+                pCommandBuffers: cmd_slot,
+            })
+            vr = Platform.queue_submit(st.ddisp.queue_submit, st.queue, 1u32, si_ptr, fence)
+        }
+        if vr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        st.slots[idx].has_recorded = false
+        st.slots[idx].submitted = !wait
+        st.slots[idx].recording = false
+        st.slots[idx].bound_pipeline = 0u64
+        if wait {
+            let wr = Platform.wait_for_fences(
+                st.ddisp.wait_for_fences, st.device, 1u32, fence_ptr, VK_TRUE, VK_WHOLE_SIZE)
+            if wr != VK_SUCCESS {
+                set_error(BSR_VK_ERR_SUBMIT)
+                return BSR_VK_ERR_SUBMIT
+            }
+            st.slots[idx].submitted = false
+        }
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn cmd_wait_raw(ctx: Context, slot: u32, timeout_ns: u64) -> i32 needs { std.Unsafe, Platform } {
+    if slot >= CMD_SLOT_COUNT {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        let idx = slot.to_u64()
+        if st.device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        if !st.slots[idx].submitted {
+            set_error(BSR_VK_OK)
+            return BSR_VK_OK
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        let fence_ptr = s.put(st.slots[idx].fence)
+        let wr = Platform.wait_for_fences(
+            st.ddisp.wait_for_fences, st.device, 1u32, fence_ptr, VK_TRUE, timeout_ns)
+        if wr == VK_TIMEOUT {
+            set_error(BSR_VK_ERR_BUSY)
+            return BSR_VK_ERR_BUSY
+        }
+        if wr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        st.slots[idx].submitted = false
+        set_error(BSR_VK_OK)
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+priv fn execute_schedule_core(
+    ctx: Context,
+    ops: [DispatchOp],
+    want_profile: bool,
+    out_op_cap: u64,
+) -> (i32, u64, Vec<u64>) needs { std.Unsafe, Platform } {
+    let r = std.hot.try_with_box_mut<ContextState, (i32, u64, Vec<u64>)>(ctx.raw, |mut st| {
+        set_error(BSR_VK_OK)
+        let empty: Vec<u64> = Vec.new<u64>()
+        if ops.len() == 0u64 { return (BSR_VK_OK, 0u64, empty) }
+        if st.device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return (BSR_VK_ERR_INVALID_ARG, 0u64, empty)
+        }
+        st.scratch_off = 0u64
+        let s = Scratch.shared(st.scratch_slab, st.scratch_cap)
+        defer s.free_all()
+        // Slot 0 is the default synchronous schedule slot.
+        if st.slots[0].submitted {
+            let fptr = s.put(st.slots[0].fence)
+            let wr = Platform.wait_for_fences(
+                st.ddisp.wait_for_fences, st.device, 1u32, fptr, VK_TRUE, VK_WHOLE_SIZE)
+            if wr != VK_SUCCESS {
+                set_error(BSR_VK_ERR_SUBMIT)
+                return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+            }
+            st.slots[0].submitted = false
+        }
+        if st.slots[0].recording || st.slots[0].has_recorded {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return (BSR_VK_ERR_INVALID_ARG, 0u64, empty)
+        }
+        let d = st.ddisp
+        let device = st.device
+        let cmd = st.slots[0].cmd
+        let fence = st.slots[0].fence
+        if Platform.reset_command_buffer(d.reset_command_buffer, cmd, 0u32) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        let bi_ptr = s.put(VkCommandBufferBeginInfo {
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        })
+        if Platform.begin_command_buffer(d.begin_command_buffer, cmd, bi_ptr) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        let do_profile = want_profile && out_op_cap >= ops.len() &&
+            st.caps.has_bda != 0u8 && st.has_timestamps && st.timestamp_pool != 0u64 &&
+            ops.len() + 1u64 <= 256u64
+        if do_profile {
+            Platform.cmd_reset_query_pool(d.cmd_reset_query_pool, cmd, st.timestamp_pool, 0u32, (ops.len() + 1u64).to_u32())
+            Platform.cmd_write_timestamp(d.cmd_write_timestamp, cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, st.timestamp_pool, 0u32)
+        }
+        let use_sync2 = st.caps.has_sync2 != 0u8
+        let mut_mb_ptr: u64 = 0u64
+        let mut_dep_ptr: u64 = 0u64
+        if use_sync2 {
+            let mb2_ptr = s.put(VkMemoryBarrier2 {
+                srcStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                srcAccessMask: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                dstStageMask: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                dstAccessMask: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+            })
+            mut_dep_ptr = s.put(VkDependencyInfo {
+                memoryBarrierCount: 1u32,
+                pMemoryBarriers: mb2_ptr,
+            })
+        } else {
+            mut_mb_ptr = s.put(VkMemoryBarrier {
+                srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                dstAccessMask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            })
+        }
+        let pc_slot = s.alloc(std.mem.size_of<PushConstants>())
+        let pc_size = std.mem.size_of<PushConstants>().to_u32()
+        let i: u64 = 0u64
+        while i < ops.len() {
+            let op = ops[i]
+            let vkpipe = pipeline_vk_handle_by_raw(op.pipeline)
+            if vkpipe == 0u64 {
+                let _ = Platform.end_command_buffer(d.end_command_buffer, cmd)
+                set_error(BSR_VK_ERR_INVALID_ARG)
+                return (BSR_VK_ERR_INVALID_ARG, 0u64, empty)
+            }
+            if op.barrier_before != 0u8 {
+                if use_sync2 {
+                    if st.sync2_use_khr {
+                        Platform.cmd_pipeline_barrier2(d.cmd_pipeline_barrier2_khr, cmd, mut_dep_ptr)
+                    } else {
+                        Platform.cmd_pipeline_barrier2(d.cmd_pipeline_barrier2, cmd, mut_dep_ptr)
+                    }
+                } else {
+                    Platform.cmd_pipeline_barrier(
+                        d.cmd_pipeline_barrier, cmd,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0u32, 1u32, mut_mb_ptr, 0u32, 0u64, 0u32, 0u64)
+                }
+            }
+            Platform.cmd_bind_pipeline(d.cmd_bind_pipeline, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vkpipe)
+            write_struct(pc_slot, op.pc)
+            Platform.cmd_push_constants(
+                d.cmd_push_constants, cmd, st.pipeline_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT, 0u32, pc_size, pc_slot)
+            Platform.cmd_dispatch(d.cmd_dispatch, cmd, op.group_x, op.group_y, op.group_z)
+            if do_profile {
+                Platform.cmd_write_timestamp(d.cmd_write_timestamp, cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    st.timestamp_pool, (i + 1u64).to_u32())
+            }
+            i += 1u64
+        }
+        if Platform.end_command_buffer(d.end_command_buffer, cmd) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        let fence_ptr = s.put(fence)
+        if Platform.reset_fences(d.reset_fences, device, 1u32, fence_ptr) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        let vr: i32 = 0i32
+        if use_sync2 {
+            let cbsi_ptr = s.put(VkCommandBufferSubmitInfo { commandBuffer: cmd })
+            let si2_ptr = s.put(VkSubmitInfo2 {
+                commandBufferInfoCount: 1u32,
+                pCommandBufferInfos: cbsi_ptr,
+            })
+            if st.sync2_use_khr {
+                vr = Platform.queue_submit2(d.queue_submit2_khr, st.queue, 1u32, si2_ptr, fence)
+            } else {
+                vr = Platform.queue_submit2(d.queue_submit2, st.queue, 1u32, si2_ptr, fence)
+            }
+        } else {
+            let cmd_slot = s.put(cmd)
+            let si_ptr = s.put(VkSubmitInfo {
+                commandBufferCount: 1u32,
+                pCommandBuffers: cmd_slot,
+            })
+            vr = Platform.queue_submit(d.queue_submit, st.queue, 1u32, si_ptr, fence)
+        }
+        if vr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        let wr = Platform.wait_for_fences(d.wait_for_fences, device, 1u32, fence_ptr, VK_TRUE, VK_WHOLE_SIZE)
+        if wr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return (BSR_VK_ERR_SUBMIT, 0u64, empty)
+        }
+        st.slots[0].submitted = false
+        st.slots[0].recording = false
+        st.slots[0].has_recorded = false
+        st.slots[0].bound_pipeline = 0u64
+        let per_op: Vec<u64> = if do_profile { Vec.with_capacity<u64>(ops.len()) } else { Vec.new<u64>() }
+        let mut_gpu_ns: u64 = 0u64
+        if do_profile {
+            let count = ops.len() + 1u64
+            let data_ptr = s.alloc(8u64 * count)
+            let qr = Platform.get_query_pool_results(
+                d.get_query_pool_results, device, st.timestamp_pool,
+                0u32, count.to_u32(), 8u64 * count, data_ptr, 8u64,
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
+            if qr == VK_SUCCESS {
+                let mask: u64 = if st.timestamp_valid_bits >= 64u32 {
+                    0xFFFF_FFFF_FFFF_FFFFu64
+                } else {
+                    (1u64 << st.timestamp_valid_bits) - 1u64
+                }
+                let prev0 = read_u64_at(data_ptr, 0u64)
+                let mut_prev = prev0
+                let j: u64 = 0u64
+                while j < ops.len() {
+                    let cur = read_u64_at(data_ptr, j + 1u64)
+                    let delta = (cur - mut_prev) & mask
+                    let ns = (delta.to_f64() * st.timestamp_period.to_f64() + 0.5f64).to_u64()
+                    per_op.push(ns)
+                    mut_gpu_ns += ns
+                    mut_prev = cur
+                    j += 1u64
+                }
+            }
+        }
+        set_error(BSR_VK_OK)
+        (BSR_VK_OK, mut_gpu_ns, per_op)
+    })
+    match r {
+        .Some(t) => t,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            (BSR_VK_ERR_INVALID_ARG, 0u64, Vec.new<u64>())
+        }
+    }
+}
+
+pub fn execute_schedule_raw(
+    ctx: Context,
+    ops: [DispatchOp],
+) -> (i32, u64) needs { std.Unsafe, Platform } {
+    let r = execute_schedule_core(ctx, ops, false, 0u64)
+    (r.0, r.1)
+}
+
+pub fn execute_schedule_profile_raw(
+    ctx: Context,
+    ops: [DispatchOp],
+    mut out_op_ns: [u64],
+) -> (i32, u64) needs { std.Unsafe, Platform } {
+    let cap = out_op_ns.len()
+    let r = execute_schedule_core(ctx, ops, true, cap)
+    let code = r.0
+    let gpu_ns = r.1
+    let per_op = r.2
+    if code == BSR_VK_OK && per_op.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < per_op.len() && i < out_op_ns.len() {
+            out_op_ns[i] = per_op[i]
+            i += 1u64
+        }
+    }
+    (code, gpu_ns)
+}
+
+pub fn smoke_test_raw(ctx: Context) -> (i32, u32) needs { std.Unsafe, Platform } {
+    set_error(BSR_VK_OK)
+    let count: u64 = 256u64
+    let bytes: u64 = count * 4u64
+    let created = buffer_create_raw(ctx, bytes, true)
+    let .Some(buf) = created else {
+        return (last_error_raw(), 0u32)
+    }
+    let pipe_opt = pipeline_create_spec_raw(ctx, SMOKE_SPV, SpecConstants {}, false)
+    let .Some(pipe) = pipe_opt else {
+        buffer_destroy_raw(ctx, buf)
+        return (last_error_raw(), 0u32)
+    }
+    let op = DispatchOp {
+        pipeline: Pipeline.raw(pipe),
+        pc: PushConstants {
+            dst_ptr: buffer_bda_raw(buf),
+            width: count.to_u32(),
+            height: 1u32,
+        },
+        group_x: 4u32,
+        group_y: 1u32,
+        group_z: 1u32,
+        barrier_before: 0u8,
+    }
+    let ops: Vec<DispatchOp> = Vec.with_capacity<DispatchOp>(1u64)
+    ops.push(op)
+    let exec = execute_schedule_raw(ctx, ops.view_of())
+    let mut_rc = exec.0
+    let mut_sum: u32 = 0u32
+    if mut_rc == BSR_VK_OK {
+        let irc = buffer_invalidate_raw(ctx, buf, 0u64, bytes)
+        if irc != BSR_VK_OK {
+            mut_rc = irc
+        } else {
+            let mp = buffer_map_ptr_raw(buf)
+            if mp == 0u64 {
+                mut_rc = BSR_VK_ERR_VERIFY
+            } else {
+                let i: u64 = 0u64
+                while i < count {
+                    let v = read_u32_at(mp, i)
+                    if v != (i.to_u32() * 3u32 + 1u32) {
+                        mut_rc = BSR_VK_ERR_VERIFY
+                        break
+                    }
+                    mut_sum += v
+                    i += 1u64
+                }
+            }
+        }
+    }
+    pipeline_destroy_raw(ctx, pipe)
+    buffer_destroy_raw(ctx, buf)
+    if mut_rc != BSR_VK_OK {
+        set_error(mut_rc)
+        return (mut_rc, 0u32)
+    }
+    set_error(BSR_VK_OK)
+    (BSR_VK_OK, mut_sum)
+}

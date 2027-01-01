@@ -89,7 +89,7 @@ jobs:
       - name: Install Blood compiler
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.25
+          sh install.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Ensure wasm-ld is available
         run: |
@@ -158,7 +158,7 @@ jobs:
       - name: Install Blood compiler
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.25
+          sh install.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Blood workspace checks and native builds
         run: |

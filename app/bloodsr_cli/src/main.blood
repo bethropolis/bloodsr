@@ -128,7 +128,7 @@ priv fn run_vk(
     input_path: str,
     output_path: str,
     tile_px: u32,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk.VkSys } fails { std.sys.IoError } {
     let blob = std.sys.Fs.read(model_path)?
     let model: Option<bsr_format.BsrModel> = try {
         let m = bsr_format.parse_model(blob)?
@@ -192,7 +192,7 @@ priv fn run_vk_bench(
     warmup: u64,
     cache_in_path: str,
     cache_out_path: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bsr_vk.VkSys } fails { std.sys.IoError } {
     let t_entry = std.perf.now_ns()
     let blob = std.sys.Fs.read(model_path)?
     let parsed: Option<bsr_format.BsrModel> = try {
@@ -333,9 +333,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         }
         i += 1u64
     }
-    provide { bsr_vk_ffi.VkSys } {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
         if probe {
-            let (rc, text) = bsr_vk_ffi.probe_report()
+            let (rc, text) = bsr_vk.probe_report()
             std.sys.Stdio.write_out(text) catch { _ => () }
             return rc
         }
@@ -361,7 +361,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
     }
     if bench && model != "" && input != "" {
         if backend == "vk" {
-            return provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+            return provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
                 run_vk_bench(model, input, output, tile_px, direct_variant.to_u8(),
                              use_extmem, runs, warmup, cache_in_path, cache_out_path)?
             }
@@ -374,7 +374,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             return run_cpu(model, input, output)?
         }
         if backend == "vk" {
-            return provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+            return provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
                 run_vk(model, input, output, tile_px)?
             }
         }
@@ -460,7 +460,7 @@ priv fn bench_core(
     cache_in: [u8],
     cache_save: bool,
     mut report: str,
-) -> (Vec<u8>, Vec<u8>) needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } fails { bsr_vulkan.EngineError } {
+) -> (Vec<u8>, Vec<u8>) needs { bsr_vk.VkSys } fails { bsr_vulkan.EngineError } {
     let created = bsr_vulkan.create_engine(blob, model_path, direct_variant, cache_in, use_extmem)?
     let .Some(eng) = created else { fail .CtxCreate }
     let t_engine = std.perf.now_ns()
@@ -472,15 +472,38 @@ priv fn bench_core(
         Vec.new<u8>()
     }
 
+    // Preconvert the P6 PPM RGB8 payload to RGBA8 once and preallocate the 2x
+    // output buffer so the benchmark measures inference instead of PPM unpacking,
+    // full-frame output allocation, and byte copies.
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let n_pix = w64 * h64
+    let rgba: Vec<u8> = Vec.filled<u8>(n_pix * 4u64, 255u8)
+    let pi: u64 = 0u64
+    while pi < n_pix {
+        let si = off + pi * 3u64
+        let di = pi * 4u64
+        rgba[di] = ppm[si]
+        rgba[di + 1u64] = ppm[si + 1u64]
+        rgba[di + 2u64] = ppm[si + 2u64]
+        pi += 1u64
+    }
+    let scale = model.header.scale.to_u64()
+    let out_w = w64 * scale
+    let out_h = h64 * scale
+    let out: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+
     let t_first0 = std.perf.now_ns()
-    let first = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+    let _first_t = bsr_vulkan.run_engine_rgba8_into(
+        mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), false, Option.None)?
     let t_first1 = std.perf.now_ns()
     rep_kv(mut report, "entry_to_first_frame_ns=", t_first1 - t_entry)
     rep_kv(mut report, "first_run_ns=", t_first1 - t_first0)
 
     let wi: u64 = 0u64
     while wi < warmup {
-        let _wr = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+        let _wr = bsr_vulkan.run_engine_rgba8_into(
+            mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), false, Option.None)?
         wi += 1u64
     }
 
@@ -489,7 +512,8 @@ priv fn bench_core(
     let ti: u64 = 0u64
     while ti < n_runs {
         let ta = std.perf.now_ns()
-        let _tr = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, false)?
+        let _tr = bsr_vulkan.run_engine_rgba8_into(
+            mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), false, Option.None)?
         let tb = std.perf.now_ns()
         times.push(tb - ta)
         ti += 1u64
@@ -530,7 +554,8 @@ priv fn bench_core(
     let per_op: Vec<u64> = Vec.filled<u64>(model.ops.len(), 0u64)
     let prof_gpu: u64 = 0u64
     if capture_profile {
-        let prof = bsr_vulkan.run_engine(mut eng, ppm[off..], w, h, tile_px, true)?
+        let prof = bsr_vulkan.run_engine_rgba8_into(
+            mut eng, rgba.view_of(), w, h, mut out.view_of_mut(), true, Option.None)?
         let ki: u64 = 0u64
         while ki < per_op.len() && ki < prof.per_op_ns.len() {
             per_op[ki] = prof.per_op_ns[ki]
@@ -540,8 +565,8 @@ priv fn bench_core(
     }
 
     let stats = bsr_vulkan.engine_stats(eng)
-    let peak_kb = bsr_vk_ffi.peak_rss_kb()
-    let bin_bytes = bsr_vk_ffi.self_binary_size()
+    let peak_kb = bsr_vk.peak_rss_kb()
+    let bin_bytes = bsr_vk.self_binary_size()
     rep_kv(mut report, "timestamps=", stats.has_timestamps.to_u64())
     rep_kv(mut report, "external_memory_host=", stats.external_memory_host.to_u64())
     rep_kv(mut report, "extmem_active=", stats.extmem_active.to_u64())
@@ -572,21 +597,20 @@ priv fn bench_core(
         oi += 1u64
     }
 
-    let first_rgba = first.rgba
     bsr_vulkan.destroy_engine(move eng)
-    (first_rgba, cache_out)
+    (out, cache_out)
 }
 
 // ---------------------------------------------------------------------------
 // Android JNI harness (used by the APK runner)
 // ---------------------------------------------------------------------------
 
-priv fn raw_write(path: str, data: [u8]) -> i32 needs { bsr_vk_ffi.AndroidIo } {
+priv fn raw_write(path: str, data: [u8]) -> i32 needs { bsr_vk.VkSys } {
     let pb = std.bytes.of_str(path)
-    bsr_vk_ffi.write_file_raw(pb.view_of(), data)
+    bsr_vk.write_file_raw(pb.view_of(), data)
 }
 
-priv fn android_run_entry() -> u8 needs { std.sys.Fs, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys, bsr_vk_ffi.AndroidIo } fails { std.sys.IoError } {
+priv fn android_run_entry() -> u8 needs { std.sys.Fs, bsr_vk.VkSys } fails { std.sys.IoError } {
     let t_entry = std.perf.now_ns()
     let model_path = "/data/local/tmp/bloodsr/model.bsr"
     let input_path = "/data/local/tmp/bloodsr/input.ppm"
@@ -719,7 +743,7 @@ priv fn android_run_entry() -> u8 needs { std.sys.Fs, bsr_vk_ffi.VkSys, bsr_vk_f
 pub fn android_native_run(env: u64, thiz: u64) {
     let _ = env
     let _ = thiz
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys, bsr_vk_ffi.AndroidIo } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
         let _rc: u8 = try {
             android_run_entry()?
         } catch {

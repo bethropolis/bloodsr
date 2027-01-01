@@ -59,6 +59,7 @@ class BsrBuilder:
     recommended_halo_px: int = 20
     tile_align_px: int = 4
     flags: int = 0
+    format_version: int = 1
     required_features: int = REQUIRED_FEATURES_V1
     in_mean: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     in_scale: float = 1.0
@@ -163,11 +164,14 @@ class BsrBuilder:
         meta_off = weight_slab_off + weight_slab_size
         meta_crc = crc32c(meta_bytes)
 
+        if self.format_version not in (BSR_VERSION, BSR_VERSION_2):
+            raise ValueError(f"Unsupported format_version: {self.format_version}")
+
         def pack_header(ctrl_crc: int) -> bytes:
             return struct.pack(
                 HEADER_FMT,
                 BSR_MAGIC,
-                BSR_VERSION,
+                self.format_version,
                 self.flags,
                 self.arch_id,
                 self.scale,
@@ -222,7 +226,7 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
     version = _u16(blob, HEADER_OFFSETS["version"])
     if magic != BSR_MAGIC:
         raise ValueError(f"Bad magic: {magic!r}")
-    if version != BSR_VERSION:
+    if version != BSR_VERSION and version != BSR_VERSION_2:
         raise ValueError(f"Unsupported version: {version}")
 
     num_slots = _u16(blob, HEADER_OFFSETS["num_slots"])
@@ -337,7 +341,7 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError(f"Tensor offset {t.offset} is not 256-byte aligned")
         if t.offset > weight_size or t.byte_size > weight_size - t.offset:
             raise ValueError("Tensor exceeds weight slab bounds")
-        if t.layout > LAYOUT_TAIL_PIXSHUFFLE2X_RGBA:
+        if t.layout > LAYOUT_VEC_F16:
             raise ValueError("Unknown tensor layout")
         if t.dtype == DTYPE_F16:
             if t.offset + t.byte_size > f16_weights_size:
@@ -349,7 +353,11 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError("Invalid tensor dtype")
 
     for op in ops:
-        if op.opcode < OP_CONV3X3_DIRECT or op.opcode > OP_INPUT_PREPROCESS:
+        is_v2_op = op.opcode == OP_DWCONV_PARTIAL or op.opcode == OP_SIMPLE_GATE
+        if is_v2_op:
+            if version != BSR_VERSION_2:
+                raise ValueError("v2 opcode in v1 model")
+        elif op.opcode < OP_CONV3X3_DIRECT or op.opcode > OP_INPUT_PREPROCESS:
             raise ValueError("Invalid opcode")
         if op.act_kind > ACT_CLAMP_01:
             raise ValueError("Invalid activation")
@@ -357,6 +365,34 @@ def parse_and_verify_bsr(blob: bytes) -> Dict[str, Any]:
             raise ValueError("Invalid epilogue flags")
         if op.in_c_pad % 4 != 0 or op.out_c_pad % 4 != 0 or op.out_c_pad == 0:
             raise ValueError("Invalid channel padding")
+        if op.opcode == OP_DWCONV_PARTIAL:
+            if op.kernel_size not in (5, 7, 9):
+                raise ValueError("Invalid DWCONV_PARTIAL kernel_size")
+            if op.active_c == 0 or op.active_c % 8 != 0 or op.total_c == 0 or op.total_c % 8 != 0 or op.active_c > op.total_c:
+                raise ValueError("Invalid DWCONV_PARTIAL channel split")
+            if op.in_c_pad != op.total_c or op.out_c_pad != op.total_c:
+                raise ValueError("DWCONV_PARTIAL total_c must match padded channels")
+            if op.weight_tid == NONE_ID or op.bias_tid == NONE_ID:
+                raise ValueError("DWCONV_PARTIAL missing weight/bias")
+            wt = tensors[op.weight_tid]
+            bt = tensors[op.bias_tid]
+            if (wt.dtype != DTYPE_F16 or wt.layout != LAYOUT_DWCONV_PARTIAL_F16
+                    or wt.byte_size < op.active_c * op.kernel_size * op.kernel_size * 2):
+                raise ValueError("DWCONV_PARTIAL invalid weight tensor")
+            if (bt.dtype != DTYPE_F16 or bt.layout != LAYOUT_VEC_F16
+                    or bt.byte_size < op.active_c * 2):
+                raise ValueError("DWCONV_PARTIAL invalid bias tensor")
+            if not math.isfinite(op.alpha) or op.alpha < 0.0:
+                raise ValueError("DWCONV_PARTIAL clamp_max must be finite and non-negative")
+            if op.act_kind != ACT_NONE or op.epilogue_flags != 0:
+                raise ValueError("DWCONV_PARTIAL requires no activation/epilogue")
+        elif op.opcode == OP_SIMPLE_GATE:
+            if op.in_c_pad % 16 != 0 or op.out_c_pad != op.in_c_pad // 2:
+                raise ValueError("Invalid SIMPLE_GATE channel split")
+            if op.total_c != 0 and op.total_c != op.in_c_pad:
+                raise ValueError("SIMPLE_GATE total_c mismatch")
+            if op.weight_tid != NONE_ID or op.bias_tid != NONE_ID or op.act_kind != ACT_NONE or op.epilogue_flags != 0:
+                raise ValueError("SIMPLE_GATE requires no weights/activation/epilogue")
         if op.in_slot0 >= num_slots or op.out_slot >= num_slots:
             raise ValueError("Op slot out of range")
         for sid in (op.in_slot1, op.in_slot2, op.scratch_slot):

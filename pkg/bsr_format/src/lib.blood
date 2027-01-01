@@ -112,6 +112,10 @@ pub struct OpDesc {
     pub groups: u16,
     pub input_fmt: u8,
     pub residual_scale: f32,
+    // v2 extension (overlays the former reserved[8] tail; zero in v1 files).
+    pub active_c: u16 = 0u16,
+    pub total_c: u16 = 0u16,
+    pub kernel_size: u16 = 0u16,
 }
 
 pub struct BsrModel {
@@ -257,7 +261,7 @@ pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
         fail .BadMagic
     }
     let version = u16_at(blob, HEADER_OFF_VERSION)
-    if version != BSR_VERSION { fail .UnsupportedVersion }
+    if version != BSR_VERSION && version != BSR_VERSION_2 { fail .UnsupportedVersion }
 
     let num_slots = u16_at(blob, HEADER_OFF_NUM_SLOTS)
     let num_tensors = u16_at(blob, HEADER_OFF_NUM_TENSORS)
@@ -402,7 +406,7 @@ pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
         if t.offset > weight_size || t.byte_size.to_u64() > weight_size - t.offset {
             fail .BadTensor
         }
-        if t.layout > LAYOUT_TAIL_PIXSHUFFLE2X_RGBA { fail .BadTensor }
+        if t.layout > LAYOUT_VEC_F16 { fail .BadTensor }
         if t.dtype == DTYPE_F16 {
             if t.offset > f16_size || t.byte_size.to_u64() > f16_size - t.offset {
                 fail .BadTensor
@@ -451,9 +455,17 @@ pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
             groups: u16_at(blob, o + OP_OFF_GROUPS),
             input_fmt: blob[o + OP_OFF_INPUT_FMT],
             residual_scale: f32_at(blob, o + OP_OFF_RESIDUAL_SCALE),
+            active_c: u16_at(blob, o + OP_OFF_ACTIVE_C),
+            total_c: u16_at(blob, o + OP_OFF_TOTAL_C),
+            kernel_size: u16_at(blob, o + OP_OFF_KERNEL_SIZE),
         }
         let valid_slots = num_slots.to_u64()
-        if op.opcode < OP_CONV3X3_DIRECT || op.opcode > OP_INPUT_PREPROCESS { fail .BadOp }
+        let is_v2_op = op.opcode == OP_DWCONV_PARTIAL || op.opcode == OP_SIMPLE_GATE
+        if is_v2_op {
+            if version != BSR_VERSION_2 { fail .BadOp }
+        } else if op.opcode < OP_CONV3X3_DIRECT || op.opcode > OP_INPUT_PREPROCESS {
+            fail .BadOp
+        }
         if op.act_kind > ACT_CLAMP_01 || op.epilogue_flags > (EPI_ADD_SRC1 | EPI_ACCUM_INTO_DST | EPI_SPAN_SYM_ATTN | EPI_ADD_NEAREST2X_INPUT) {
             fail .BadOp
         }
@@ -481,6 +493,54 @@ pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
         let op = ops[oi]
         let ic = op.in_c_pad.to_u64()
         let oc = op.out_c_pad.to_u64()
+        if op.opcode == OP_DWCONV_PARTIAL {
+            let k = op.kernel_size.to_u64()
+            let active = op.active_c.to_u64()
+            let total = op.total_c.to_u64()
+            if k != 5u64 && k != 7u64 && k != 9u64 { fail .BadOp }
+            if active == 0u64 || (active % 8u64) != 0u64 ||
+               total == 0u64 || (total % 8u64) != 0u64 || active > total ||
+               ic != total || oc != total {
+                fail .BadOp
+            }
+            if op.weight_tid == NONE_ID || op.bias_tid == NONE_ID { fail .BadOp }
+            let wt = tensors[op.weight_tid.to_u64()]
+            let bt = tensors[op.bias_tid.to_u64()]
+            if wt.dtype != DTYPE_F16 || wt.layout != LAYOUT_DWCONV_PARTIAL_F16 ||
+               wt.byte_size.to_u64() < active * k * k * 2u64 {
+                fail .BadOp
+            }
+            if bt.dtype != DTYPE_F16 || bt.layout != LAYOUT_VEC_F16 ||
+               bt.byte_size.to_u64() < active * 2u64 {
+                fail .BadOp
+            }
+            if op.alpha != op.alpha || op.alpha < 0.0f32 { fail .BadOp }
+            if op.act_kind != ACT_NONE || op.epilogue_flags != 0u8 { fail .BadOp }
+            let ss = slots[op.in_slot0.to_u64()]
+            let ds = slots[op.out_slot.to_u64()]
+            if ss.dtype != DTYPE_F16 || ds.dtype != DTYPE_F16 ||
+               ss.channels_padded.to_u64() != total || ds.channels_padded.to_u64() != total ||
+               ss.scale_num != 1u8 || ds.scale_num != 1u8 {
+                fail .BadOp
+            }
+        } else if op.opcode == OP_SIMPLE_GATE {
+            if op.in_c_pad.to_u64() == 0u64 || (op.in_c_pad.to_u64() % 16u64) != 0u64 ||
+               oc != ic / 2u64 {
+                fail .BadOp
+            }
+            if op.total_c != 0u16 && op.total_c != op.in_c_pad { fail .BadOp }
+            if op.weight_tid != NONE_ID || op.bias_tid != NONE_ID ||
+               op.act_kind != ACT_NONE || op.epilogue_flags != 0u8 {
+                fail .BadOp
+            }
+            let ss = slots[op.in_slot0.to_u64()]
+            let ds = slots[op.out_slot.to_u64()]
+            if ss.dtype != DTYPE_F16 || ds.dtype != DTYPE_F16 ||
+               ss.channels_padded != op.in_c_pad || ds.channels_padded != op.out_c_pad ||
+               ss.scale_num != 1u8 || ds.scale_num != 1u8 {
+                fail .BadOp
+            }
+        }
         if op.opcode == OP_CONV3X3_DIRECT ||
            op.opcode == OP_CONV3X3_WINOGRAD_F2X2 ||
            op.opcode == OP_CONV1X1 ||
@@ -511,7 +571,7 @@ pub fn parse_zone0(blob: [u8]) -> BsrModel fails { ParseError } {
                 if wt.byte_size.to_u64() < 4u64 * 9u64 * ic * 4u64 * 2u64 { fail .BadOp }
             }
         }
-        if op.bias_tid != NONE_ID {
+        if op.bias_tid != NONE_ID && op.opcode != OP_DWCONV_PARTIAL {
             let bt = tensors[op.bias_tid.to_u64()]
             if bt.dtype != DTYPE_F32 || bt.layout != LAYOUT_VEC4_FP32 { fail .BadOp }
             if op.opcode == OP_INPUT_PREPROCESS {

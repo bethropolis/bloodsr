@@ -22,11 +22,15 @@ SHADERS=(
     "02_conv3x3_direct"
     "02_conv3x3_o4_shared"
     "02_conv3x3_o8"
+    "02_conv3x3_o8_mali"
     "03_conv1x1"
+    "03_conv1x1_fused"
     "04_conv3x3_pixshuffle2x_out"
     "05_winograd_input_transform"
     "06_winograd_gemm"
     "07_winograd_output_transform"
+    "08_dwconv_partial"
+    "09_simple_gate"
 )
 
 for name in "${SHADERS[@]}"; do

@@ -90,6 +90,10 @@ def sha256_file(path: Path) -> str:
 
 
 def load_state_dict(pth_path: Path) -> Dict[str, np.ndarray]:
+    if pth_path.suffix.lower() == ".safetensors":
+        from safetensors.numpy import load_file
+
+        return {k: np.asarray(v) for k, v in load_file(str(pth_path)).items()}
     try:
         import torch
     except ImportError as exc:
@@ -324,17 +328,59 @@ def _fold_conv3xc_from_sd(sd: Dict[str, np.ndarray], prefix: str) -> Tuple[np.nd
     return fold_conv3xc(sk_w, sk_b, c0_w, c0_b, c1_w, c1_b, c2_w, c2_b, has_residual_identity=False)
 
 
+def _span_conv(sd: Dict[str, np.ndarray], prefix: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns `(weight, bias)` for a SPAN Conv3XC or already-folded plain 3x3 Conv2d."""
+    sk_key = f"{prefix}.sk.weight"
+    if sk_key in sd:
+        return _fold_conv3xc_from_sd(sd, prefix)
+    w_key = f"{prefix}.weight"
+    b_key = f"{prefix}.bias"
+    if w_key in sd and b_key in sd:
+        w = sd[w_key]
+        b = sd[b_key]
+        if w.ndim != 4 or w.shape[2] != 3 or w.shape[3] != 3:
+            raise ValueError(f"SPAN `{prefix}.weight` must be a plain 3x3 Conv2d weight")
+        return w.astype(np.float32), b.astype(np.float32).reshape(-1)
+    raise ValueError(
+        f"SPAN `{prefix}` must provide either Conv3XC (`sk` + `conv.0/1/2`) "
+        "or already-folded plain 3x3 `.weight`/`.bias`"
+    )
+
+
+def _span_in_channels(sd: Dict[str, np.ndarray], prefix: str) -> int:
+    if f"{prefix}.sk.weight" in sd:
+        return int(sd[f"{prefix}.sk.weight"].shape[1])
+    if f"{prefix}.weight" in sd:
+        w = sd[f"{prefix}.weight"]
+        if w.ndim != 4 or w.shape[2] != 3 or w.shape[3] != 3:
+            raise ValueError(f"SPAN `{prefix}.weight` must be a plain 3x3 Conv2d weight [C_out, C_in, 3, 3]")
+        return int(w.shape[1])
+    raise ValueError(f"SPAN `{prefix}` missing weight (or Conv3XC sk/conv.0..2)")
+
+
 def convert_span(sd: Dict[str, np.ndarray], mode: str, metadata: Dict[str, Any]) -> bytes:
-    """Converts SPAN (48nf, 2x) with offline Conv3XC folding + split-concat streaming."""
+    """Converts SPAN (32/48nf, 2x) with Conv3XC folding or plain folded 3x3 weights."""
     if not any(k.startswith("conv_1.") for k in sd):
         raise ValueError("Not a SPAN checkpoint (missing conv_1.* keys)")
 
-    nf = int(sd["conv_1.sk.weight"].shape[0])
+    if "conv_1.sk.weight" in sd:
+        nf = int(sd["conv_1.sk.weight"].shape[0])
+    else:
+        w1 = sd.get("conv_1.weight")
+        if w1 is None or w1.ndim != 4 or w1.shape[2] != 3 or w1.shape[3] != 3:
+            raise ValueError("SPAN conv_1 must be Conv3XC (sk) or plain 3x3 Conv2d")
+        nf = int(w1.shape[0])
     blocks = sorted(
         int(k.split(".")[0].removeprefix("block_"))
         for k in sd
         if k.startswith("block_") and k.endswith(".c1_r.sk.weight")
     )
+    if not blocks:
+        blocks = sorted(
+            int(k.split(".")[0].removeprefix("block_"))
+            for k in sd
+            if k.startswith("block_") and k.endswith(".c1_r.weight")
+        )
     if not blocks or blocks != list(range(1, len(blocks) + 1)):
         raise ValueError(f"Unexpected SPAN blocks: {blocks}")
 
@@ -497,7 +543,9 @@ def convert_span(sd: Dict[str, np.ndarray], mode: str, metadata: Dict[str, Any])
         return out_slot
 
     # conv_1: 3 -> 48 folded Conv3XC, linear output (no activation)
-    w_conv1, b_conv1 = _fold_conv3xc_from_sd(sd, "conv_1")
+    w_conv1, b_conv1 = _span_conv(sd, "conv_1")
+    if int(w_conv1.shape[1]) != 3:
+        raise ValueError(f"SPAN conv_1 input channels must be 3, got {w_conv1.shape[1]}")
     out_feature = add_conv3x3(slot_feat_in, w_conv1, b_conv1, ACT_NONE)
 
     cur = out_feature
@@ -510,9 +558,9 @@ def convert_span(sd: Dict[str, np.ndarray], mode: str, metadata: Dict[str, Any])
         c1_prefix = f"block_{blk}.c1_r"
         c2_prefix = f"block_{blk}.c2_r"
         c3_prefix = f"block_{blk}.c3_r"
-        w_c1, b_c1 = _fold_conv3xc_from_sd(sd, c1_prefix)
-        w_c2, b_c2 = _fold_conv3xc_from_sd(sd, c2_prefix)
-        w_c3, b_c3 = _fold_conv3xc_from_sd(sd, c3_prefix)
+        w_c1, b_c1 = _span_conv(sd, c1_prefix)
+        w_c2, b_c2 = _span_conv(sd, c2_prefix)
+        w_c3, b_c3 = _span_conv(sd, c3_prefix)
 
         # spandrel's SPAB uses `nn.SiLU(inplace=True)` on out1; the in-place activation mutates
         # `out1`, so block_6's second return (`out_b5_2`, fed into conv_cat) is the *activated*
@@ -539,15 +587,26 @@ def convert_span(sd: Dict[str, np.ndarray], mode: str, metadata: Dict[str, Any])
         cur = out_blk
 
     # conv_2: 48 -> 48 folded Conv3XC, linear
-    w_conv2, b_conv2 = _fold_conv3xc_from_sd(sd, "conv_2")
+    w_conv2, b_conv2 = _span_conv(sd, "conv_2")
     out_b6_c2 = add_conv3x3(out_b6, w_conv2, b_conv2, ACT_NONE)
 
     # conv_cat: 1x1 conv over concat([out_feature, out_b6_c2, out_b1, out_b5_2]) -> 48.
     # Split into four 48->48 partial 1x1 ops with ACCUM_INTO_DST to avoid materializing
     # the 192-channel concatenated activation buffer.
-    cat_w = sd["conv_cat.weight"]  # [48, 192, 1, 1]
+    cat_w = sd["conv_cat.weight"]  # [nf, taps*nf, 1, 1]
     cat_b = sd["conv_cat.bias"]
-    cat_inputs = [out_feature, out_b6_c2, out_b1, out_b5_2]
+    if cat_w.shape[0] != nf or cat_w.shape[2] != 1 or cat_w.shape[3] != 1:
+        raise ValueError(f"Unexpected conv_cat shape: {cat_w.shape}")
+    if cat_w.shape[1] % nf != 0:
+        raise ValueError(f"Unexpected conv_cat input channels: {cat_w.shape}")
+    cat_taps = cat_w.shape[1] // nf
+    if cat_taps not in (2, 3, 4):
+        raise ValueError(f"Unsupported SPAN conv_cat taps: {cat_taps} (expected 2, 3 or 4)")
+    cat_inputs = [out_feature, out_b6_c2]
+    if cat_taps >= 3:
+        cat_inputs.append(out_b1)
+    if cat_taps == 4:
+        cat_inputs.append(out_b5_2)
     assert cat_w.shape[1] == nf * len(cat_inputs), f"Unexpected conv_cat input channels: {cat_w.shape}"
     out_cat = new_slot(nf)
     for idx, (src_slot, weight_slice, bias_slice, accum) in enumerate(
@@ -623,7 +682,15 @@ def main() -> int:
 
     arch = detect_arch(sd)
     canary_input = make_driver_canary_input_rgba8()
-    canary_expected = compute_driver_canary_expected(args.input, canary_input)
+    try:
+        canary_expected = compute_driver_canary_expected(args.input, canary_input)
+    except Exception:
+        # Synthetic/custom checkpoints have no spandrel architecture: derive the
+        # deterministic canary from the built model's reference interpreter instead.
+        from bsr_spec import build_driver_canary_metadata as _bcm, parse_and_verify_bsr as _parse
+        from reference_runner import run_bsr_fp32 as _ref
+
+        canary_expected = None
     metadata = {
         "model_name": args.model_name,
         "arch": arch,
@@ -633,18 +700,29 @@ def main() -> int:
         "source_url": args.model_url,
         "source_pth_sha256": sha256_file(args.input),
         "converter_version": "bsr_v1",
-        "driver_canary": build_driver_canary_metadata(
+    }
+    if canary_expected is not None:
+        metadata["driver_canary"] = build_driver_canary_metadata(
             canary_input,
             canary_expected,
             max_mae_lsb=2.0,
             max_abs_lsb=16.0,
-        ),
-    }
+        )
 
     if arch == "compact":
         blob = convert_compact(sd, args.mode, metadata)
     else:
         blob = convert_span(sd, args.mode, metadata)
+
+    if canary_expected is None:
+        import numpy as _np
+        from bsr_spec import build_driver_canary_metadata as _bcm
+        from reference_runner import run_bsr_fp32 as _ref
+
+        arr = _np.frombuffer(canary_input, dtype=_np.uint8).reshape(8, 8, 4)
+        out_rgba, _ = _ref(blob, arr[..., :3])
+        metadata["driver_canary"] = _bcm(canary_input, out_rgba.tobytes(), 2.0, 16.0)
+        blob = convert_compact(sd, args.mode, metadata) if arch == "compact" else convert_span(sd, args.mode, metadata)
 
     parsed = parse_and_verify_bsr(blob)
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -651,6 +651,7 @@ pub fn compute_canary_expected(canary_blob: [u8]) -> Vec<u8> fails { bsr_convert
                 .UnsupportedOp { opcode } => "writer: canary CPU run hit unsupported opcode ${opcode}",
                 .UnsupportedLayout { layout } => "writer: canary CPU run hit unsupported layout ${layout}",
                 .BadShape => "writer: canary CPU run failed (bad shape)",
+                .Cancelled => "writer: canary CPU run cancelled",
             }
             fail bsr_convert.common.ConvertError { message: msg }
         }

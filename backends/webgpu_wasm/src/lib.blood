@@ -44,6 +44,9 @@ priv fn shader_name(kind: bsr_plan.ShaderKind) -> str {
     if kind is .TailPixShuffle2x { return "tail_pixshuffle2x" }
     if kind is .WinogradInput { return "winograd_input" }
     if kind is .WinogradGemm { return "winograd_gemm" }
+    if kind is .WinogradOutput { return "winograd_output" }
+    if kind is .DwConvPartial { return "dwconv_partial" }
+    if kind is .SimpleGate { return "simple_gate" }
     "winograd_output"
 }
 

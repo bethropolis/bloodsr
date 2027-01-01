@@ -35,7 +35,7 @@ request.
 Run the full local verification suite from the repository root:
 
 ```bash
-# Blood workspace checks (requires Blood 0.0.25)
+# Blood workspace checks (requires Blood 0.0.30)
 blood check
 blood test
 
@@ -89,7 +89,7 @@ own `.pth` or `.safetensors` checkpoints into `.bsr` v1 locally with
 - Keep `pkg/bsr_format`, `pkg/bsr_cpu`, `pkg/bsr_plan`, and
   `backends/webgpu_wasm` pure compute (`caps: []`, no host I/O, FFI, or
   network).
-- Keep all Vulkan FFI and native C shim changes inside `pkg/bsr_vk_ffi`.
+- Keep all Vulkan FFI and native C glue changes inside `pkg/bsr_vk` (`src/abi.blood`, `src/loader.blood`, `csrc/glue.c`).
 - Preserve FP16 weight storage with FP32 accumulation, and keep bounds checks
   subtraction-based in the `.bsr` parser.
 - Follow the surrounding naming and file conventions; update tests with

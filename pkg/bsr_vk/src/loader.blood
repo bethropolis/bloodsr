@@ -1,0 +1,183 @@
+namespace bsr_vk
+
+// Dynamic Vulkan loader + instance/device dispatch tables.
+// All entry points are resolved once through vkGetInstanceProcAddr /
+// vkGetDeviceProcAddr and then invoked directly via the driver pointer.
+
+@derive(Copy)
+pub struct InstanceDispatch {
+    pub destroy_instance: u64 = 0u64
+    pub enumerate_physical_devices: u64 = 0u64
+    pub get_physical_device_properties2: u64 = 0u64
+    pub get_physical_device_features2: u64 = 0u64
+    pub get_physical_device_queue_family_properties: u64 = 0u64
+    pub get_physical_device_memory_properties: u64 = 0u64
+    pub enumerate_device_extension_properties: u64 = 0u64
+    pub create_device: u64 = 0u64
+    pub get_device_proc_addr: u64 = 0u64
+    pub get_physical_device_cooperative_matrix_properties_khr: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct DeviceDispatch {
+    pub get_device_queue: u64 = 0u64
+    pub destroy_device: u64 = 0u64
+    pub create_command_pool: u64 = 0u64
+    pub destroy_command_pool: u64 = 0u64
+    pub allocate_command_buffers: u64 = 0u64
+    pub free_command_buffers: u64 = 0u64
+    pub reset_command_buffer: u64 = 0u64
+    pub begin_command_buffer: u64 = 0u64
+    pub end_command_buffer: u64 = 0u64
+    pub create_fence: u64 = 0u64
+    pub destroy_fence: u64 = 0u64
+    pub wait_for_fences: u64 = 0u64
+    pub reset_fences: u64 = 0u64
+    pub create_buffer: u64 = 0u64
+    pub destroy_buffer: u64 = 0u64
+    pub get_buffer_memory_requirements: u64 = 0u64
+    pub allocate_memory: u64 = 0u64
+    pub free_memory: u64 = 0u64
+    pub bind_buffer_memory: u64 = 0u64
+    pub map_memory: u64 = 0u64
+    pub unmap_memory: u64 = 0u64
+    pub flush_mapped_memory_ranges: u64 = 0u64
+    pub invalidate_mapped_memory_ranges: u64 = 0u64
+    pub get_buffer_device_address: u64 = 0u64
+    pub get_buffer_device_address_khr: u64 = 0u64
+    pub create_shader_module: u64 = 0u64
+    pub destroy_shader_module: u64 = 0u64
+    pub create_pipeline_layout: u64 = 0u64
+    pub destroy_pipeline_layout: u64 = 0u64
+    pub create_pipeline_cache: u64 = 0u64
+    pub destroy_pipeline_cache: u64 = 0u64
+    pub get_pipeline_cache_data: u64 = 0u64
+    pub create_compute_pipelines: u64 = 0u64
+    pub destroy_pipeline: u64 = 0u64
+    pub cmd_bind_pipeline: u64 = 0u64
+    pub cmd_push_constants: u64 = 0u64
+    pub cmd_dispatch: u64 = 0u64
+    pub cmd_fill_buffer: u64 = 0u64
+    pub cmd_copy_buffer: u64 = 0u64
+    pub cmd_pipeline_barrier: u64 = 0u64
+    pub queue_submit: u64 = 0u64
+    pub queue_wait_idle: u64 = 0u64
+    pub cmd_pipeline_barrier2: u64 = 0u64
+    pub cmd_pipeline_barrier2_khr: u64 = 0u64
+    pub queue_submit2: u64 = 0u64
+    pub queue_submit2_khr: u64 = 0u64
+    pub create_query_pool: u64 = 0u64
+    pub destroy_query_pool: u64 = 0u64
+    pub cmd_reset_query_pool: u64 = 0u64
+    pub cmd_write_timestamp: u64 = 0u64
+    pub get_query_pool_results: u64 = 0u64
+    pub get_memory_host_pointer_properties_ext: u64 = 0u64
+}
+
+pub const RTLD_NOW: i32 = 2i32
+
+/// Opens the system Vulkan loader; returns (lib_handle, gipa_fp) or (0, 0).
+pub fn loader_open() -> (u64, u64) needs { std.Unsafe, Platform } {
+    let lib = Platform.dlopen(c"libvulkan.so.1", RTLD_NOW)
+    let handle = if lib != 0u64 {
+        lib
+    } else {
+        Platform.dlopen(c"libvulkan.so", RTLD_NOW)
+    }
+    if handle == 0u64 { return (0u64, 0u64) }
+    let gipa = Platform.dlsym(handle, c"vkGetInstanceProcAddr")
+    if gipa == 0u64 {
+        let _ = Platform.dlclose(handle)
+        (0u64, 0u64)
+    } else {
+        (handle, gipa)
+    }
+}
+
+pub fn loader_proc(gipa: u64, instance: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, Platform } {
+    Platform.get_instance_proc_addr(gipa, instance, name)
+}
+
+pub fn loader_device_proc(gdpa: u64, device: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, Platform } {
+    Platform.get_device_proc_addr(gdpa, device, name)
+}
+
+pub fn loader_load_instance_dispatch(gipa: u64, instance: u64) -> InstanceDispatch needs { std.Unsafe, Platform } {
+    let d = InstanceDispatch {}
+    d.destroy_instance = loader_proc(gipa, instance, c"vkDestroyInstance")
+    d.enumerate_physical_devices = loader_proc(gipa, instance, c"vkEnumeratePhysicalDevices")
+    d.get_physical_device_properties2 = loader_proc(gipa, instance, c"vkGetPhysicalDeviceProperties2")
+    if d.get_physical_device_properties2 == 0u64 {
+        d.get_physical_device_properties2 = loader_proc(gipa, instance, c"vkGetPhysicalDeviceProperties2KHR")
+    }
+    d.get_physical_device_features2 = loader_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2")
+    if d.get_physical_device_features2 == 0u64 {
+        d.get_physical_device_features2 = loader_proc(gipa, instance, c"vkGetPhysicalDeviceFeatures2KHR")
+    }
+    d.get_physical_device_queue_family_properties = loader_proc(gipa, instance, c"vkGetPhysicalDeviceQueueFamilyProperties")
+    d.get_physical_device_memory_properties = loader_proc(gipa, instance, c"vkGetPhysicalDeviceMemoryProperties")
+    d.enumerate_device_extension_properties = loader_proc(gipa, instance, c"vkEnumerateDeviceExtensionProperties")
+    d.create_device = loader_proc(gipa, instance, c"vkCreateDevice")
+    d.get_device_proc_addr = loader_proc(gipa, instance, c"vkGetDeviceProcAddr")
+    d.get_physical_device_cooperative_matrix_properties_khr =
+        loader_proc(gipa, instance, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+    d
+}
+
+pub fn loader_load_device_dispatch(gdpa: u64, device: u64) -> DeviceDispatch needs { std.Unsafe, Platform } {
+    let d = DeviceDispatch {}
+    d.get_device_queue = loader_device_proc(gdpa, device, c"vkGetDeviceQueue")
+    d.destroy_device = loader_device_proc(gdpa, device, c"vkDestroyDevice")
+    d.create_command_pool = loader_device_proc(gdpa, device, c"vkCreateCommandPool")
+    d.destroy_command_pool = loader_device_proc(gdpa, device, c"vkDestroyCommandPool")
+    d.allocate_command_buffers = loader_device_proc(gdpa, device, c"vkAllocateCommandBuffers")
+    d.free_command_buffers = loader_device_proc(gdpa, device, c"vkFreeCommandBuffers")
+    d.reset_command_buffer = loader_device_proc(gdpa, device, c"vkResetCommandBuffer")
+    d.begin_command_buffer = loader_device_proc(gdpa, device, c"vkBeginCommandBuffer")
+    d.end_command_buffer = loader_device_proc(gdpa, device, c"vkEndCommandBuffer")
+    d.create_fence = loader_device_proc(gdpa, device, c"vkCreateFence")
+    d.destroy_fence = loader_device_proc(gdpa, device, c"vkDestroyFence")
+    d.wait_for_fences = loader_device_proc(gdpa, device, c"vkWaitForFences")
+    d.reset_fences = loader_device_proc(gdpa, device, c"vkResetFences")
+    d.create_buffer = loader_device_proc(gdpa, device, c"vkCreateBuffer")
+    d.destroy_buffer = loader_device_proc(gdpa, device, c"vkDestroyBuffer")
+    d.get_buffer_memory_requirements = loader_device_proc(gdpa, device, c"vkGetBufferMemoryRequirements")
+    d.allocate_memory = loader_device_proc(gdpa, device, c"vkAllocateMemory")
+    d.free_memory = loader_device_proc(gdpa, device, c"vkFreeMemory")
+    d.bind_buffer_memory = loader_device_proc(gdpa, device, c"vkBindBufferMemory")
+    d.map_memory = loader_device_proc(gdpa, device, c"vkMapMemory")
+    d.unmap_memory = loader_device_proc(gdpa, device, c"vkUnmapMemory")
+    d.flush_mapped_memory_ranges = loader_device_proc(gdpa, device, c"vkFlushMappedMemoryRanges")
+    d.invalidate_mapped_memory_ranges = loader_device_proc(gdpa, device, c"vkInvalidateMappedMemoryRanges")
+    d.get_buffer_device_address = loader_device_proc(gdpa, device, c"vkGetBufferDeviceAddress")
+    d.get_buffer_device_address_khr = loader_device_proc(gdpa, device, c"vkGetBufferDeviceAddressKHR")
+    d.create_shader_module = loader_device_proc(gdpa, device, c"vkCreateShaderModule")
+    d.destroy_shader_module = loader_device_proc(gdpa, device, c"vkDestroyShaderModule")
+    d.create_pipeline_layout = loader_device_proc(gdpa, device, c"vkCreatePipelineLayout")
+    d.destroy_pipeline_layout = loader_device_proc(gdpa, device, c"vkDestroyPipelineLayout")
+    d.create_pipeline_cache = loader_device_proc(gdpa, device, c"vkCreatePipelineCache")
+    d.destroy_pipeline_cache = loader_device_proc(gdpa, device, c"vkDestroyPipelineCache")
+    d.get_pipeline_cache_data = loader_device_proc(gdpa, device, c"vkGetPipelineCacheData")
+    d.create_compute_pipelines = loader_device_proc(gdpa, device, c"vkCreateComputePipelines")
+    d.destroy_pipeline = loader_device_proc(gdpa, device, c"vkDestroyPipeline")
+    d.cmd_bind_pipeline = loader_device_proc(gdpa, device, c"vkCmdBindPipeline")
+    d.cmd_push_constants = loader_device_proc(gdpa, device, c"vkCmdPushConstants")
+    d.cmd_dispatch = loader_device_proc(gdpa, device, c"vkCmdDispatch")
+    d.cmd_fill_buffer = loader_device_proc(gdpa, device, c"vkCmdFillBuffer")
+    d.cmd_copy_buffer = loader_device_proc(gdpa, device, c"vkCmdCopyBuffer")
+    d.cmd_pipeline_barrier = loader_device_proc(gdpa, device, c"vkCmdPipelineBarrier")
+    d.queue_submit = loader_device_proc(gdpa, device, c"vkQueueSubmit")
+    d.queue_wait_idle = loader_device_proc(gdpa, device, c"vkQueueWaitIdle")
+    d.cmd_pipeline_barrier2 = loader_device_proc(gdpa, device, c"vkCmdPipelineBarrier2")
+    d.cmd_pipeline_barrier2_khr = loader_device_proc(gdpa, device, c"vkCmdPipelineBarrier2KHR")
+    d.queue_submit2 = loader_device_proc(gdpa, device, c"vkQueueSubmit2")
+    d.queue_submit2_khr = loader_device_proc(gdpa, device, c"vkQueueSubmit2KHR")
+    d.create_query_pool = loader_device_proc(gdpa, device, c"vkCreateQueryPool")
+    d.destroy_query_pool = loader_device_proc(gdpa, device, c"vkDestroyQueryPool")
+    d.cmd_reset_query_pool = loader_device_proc(gdpa, device, c"vkCmdResetQueryPool")
+    d.cmd_write_timestamp = loader_device_proc(gdpa, device, c"vkCmdWriteTimestamp")
+    d.get_query_pool_results = loader_device_proc(gdpa, device, c"vkGetQueryPoolResults")
+    d.get_memory_host_pointer_properties_ext =
+        loader_device_proc(gdpa, device, c"vkGetMemoryHostPointerPropertiesEXT")
+    d
+}

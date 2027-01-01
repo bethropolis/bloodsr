@@ -1,0 +1,150 @@
+namespace bsr_vk
+
+// ---- Status codes (preserved values from the former C shim) -----------------
+pub const BSR_VK_OK: i32 = 0i32
+pub const BSR_VK_ERR_DLOPEN: i32 = -1i32
+pub const BSR_VK_ERR_NO_DEVICE: i32 = -2i32
+pub const BSR_VK_ERR_MISSING_FEATURE: i32 = -3i32
+pub const BSR_VK_ERR_OOM: i32 = -4i32
+pub const BSR_VK_ERR_SHADER: i32 = -5i32
+pub const BSR_VK_ERR_SUBMIT: i32 = -6i32
+pub const BSR_VK_ERR_INVALID_ARG: i32 = -7i32
+pub const BSR_VK_ERR_VERIFY: i32 = -8i32
+pub const BSR_VK_ERR_BUSY: i32 = -9i32
+
+pub fn set_error(code: i32) needs { Platform } {
+    Platform.glue_set_vk_error(code)
+}
+
+pub fn last_error_raw() -> i32 needs { Platform } {
+    Platform.glue_get_vk_error()
+}
+
+/// Numeric device capabilities. The first fields mirror the historical C shim;
+/// cooperative-matrix and float32-atomic support are optional extensions.
+@derive(Copy)
+@repr(C)
+pub struct DeviceCaps {
+    pub api_version: u32 = 0u32
+    pub vendor_id: u32 = 0u32
+    pub device_id: u32 = 0u32
+    pub compute_queue_family: u32 = 0u32
+    pub min_storage_buffer_offset_align: u32 = 0u32
+    pub max_push_constants_size: u32 = 0u32
+    pub max_compute_shared_memory_size: u32 = 0u32
+    pub max_compute_workgroup_invocations: u32 = 0u32
+    pub subgroup_size: u32 = 0u32
+    pub uma_heap_index: u32 = 0u32
+    pub has_fp16_arith: u8 = 0u8
+    pub has_fp16_storage: u8 = 0u8
+    pub has_bda: u8 = 0u8
+    pub has_sync2: u8 = 0u8
+    pub has_external_mem_host: u8 = 0u8
+    pub has_uma_device_local: u8 = 0u8
+    pub has_int64: u8 = 0u8
+    pub has_coop_matrix: u8 = 0u8
+    pub has_coop_matrix_robust: u8 = 0u8
+    pub has_atomic_float: u8 = 0u8
+    pub _pad0: u8 = 0u8
+    pub coop_tile_count: u32 = 0u32
+}
+
+/// One optional cooperative-matrix configuration probed from the device.
+@derive(Copy)
+pub struct CoopTile {
+    pub m_size: u32 = 0u32
+    pub n_size: u32 = 0u32
+    pub k_size: u32 = 0u32
+    pub a_type: u32 = 0u32
+    pub b_type: u32 = 0u32
+    pub c_type: u32 = 0u32
+    pub result_type: u32 = 0u32
+    pub saturating: u8 = 0u8
+    pub scope: u32 = 0u32
+}
+
+/// 64-byte push constant block used by the embedded inference shaders.
+@derive(Copy)
+@repr(C)
+pub struct PushConstants {
+    pub src0_ptr: u64 = 0u64
+    pub src1_ptr: u64 = 0u64
+    pub src2_ptr: u64 = 0u64
+    pub dst_ptr: u64 = 0u64
+    pub weight_ptr: u64 = 0u64
+    pub bias_ptr: u64 = 0u64
+    pub aux_ptr: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+/// Pipeline specialization constants baked into each VkPipeline variant.
+@derive(Copy)
+@repr(C)
+pub struct SpecConstants {
+    pub in_c4: u32 = 0u32
+    pub out_c4: u32 = 0u32
+    pub act_kind: u32 = 0u32
+    pub epilogue_flags: u32 = 0u32
+    pub alpha_bits: u32 = 0u32
+}
+
+/// One recorded dispatch in a schedule batch.
+@derive(Copy)
+@repr(C)
+pub struct DispatchOp {
+    pub pipeline: u64 = 0u64
+    pub pc: PushConstants = PushConstants {}
+    pub group_x: u32 = 0u32
+    pub group_y: u32 = 0u32
+    pub group_z: u32 = 0u32
+    pub barrier_before: u8 = 0u8
+    pub _pad0: u8 = 0u8
+    pub _pad1: u8 = 0u8
+    pub _pad2: u8 = 0u8
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct Context {
+    priv raw: u64,
+}
+
+pub fn Context.raw(c: Context) -> u64 { c.raw }
+
+@derive(Copy)
+@repr(transparent)
+pub struct Buffer {
+    priv raw: u64,
+}
+
+pub fn Buffer.raw(b: Buffer) -> u64 { b.raw }
+
+@derive(Copy)
+@repr(transparent)
+pub struct Pipeline {
+    priv raw: u64,
+}
+
+pub fn Pipeline.raw(p: Pipeline) -> u64 { p.raw }
+
+/// Aligned sub-view into a backing allocation (BDA is already offset-adjusted).
+@derive(Copy)
+pub struct BufferView {
+    pub buffer: Buffer = Buffer { raw: 0u64 },
+    pub byte_offset: u64 = 0u64,
+    pub byte_size: u64 = 0u64,
+    pub bda: u64 = 0u64,
+}
+
+/// Sub-allocating arena over one preallocated device-local/host-visible VkBuffer.
+@derive(Copy)
+pub struct Arena {
+    pub buffer: Buffer,
+    pub capacity: u64,
+    pub cursor: u64,
+    pub default_align: u64,
+    pub host_visible: bool,
+}
+
+pub const CMD_SLOT_COUNT: u32 = 2u32

@@ -35,6 +35,8 @@ pub enum ShaderKind {
     WinogradInput,
     WinogradGemm,
     WinogradOutput,
+    DwConvPartial,
+    SimpleGate,
 }
 
 @derive(Copy)
@@ -64,6 +66,19 @@ pub struct BloodsrConfig {
 pub fn emit_progress(cfg: BloodsrConfig, ev: ProgressEvent) {
     if cfg.progress is .Some(cb) {
         cb(ev)
+    }
+}
+
+/// Pure cancellation check service. `token == 0u64` means no token.
+/// Kept free of host I/O/FFI so `bsr_plan`, `bsr_cpu`, and the WASM core stay pure.
+pub service CancelCheck {
+    fn is_cancelled(token: u64) -> bool
+}
+
+/// Stateless default used when cancellation is not requested.
+pub layer NeverCancel: CancelCheck {
+    fn is_cancelled(_token: u64) -> bool {
+        false
     }
 }
 
@@ -469,6 +484,8 @@ pub fn resolve_op_shader(model: bsr_format.BsrModel, op_index: u64, pref: Kernel
     if op.opcode == bsr_format.OP_INPUT_PREPROCESS { return .InputPreprocess }
     if op.opcode == bsr_format.OP_CONV1X1 { return .Conv1x1 }
     if op.opcode == bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT { return .TailPixShuffle2x }
+    if op.opcode == bsr_format.OP_DWCONV_PARTIAL { return .DwConvPartial }
+    if op.opcode == bsr_format.OP_SIMPLE_GATE { return .SimpleGate }
     if op.opcode == bsr_format.OP_CONV3X3_WINOGRAD_F2X2 { return .WinogradInput } // expanded to 3 stages by planner
     if op.weight_tid != bsr_format.NONE_ID {
         let layout = model.tensors[op.weight_tid.to_u64()].layout
@@ -501,6 +518,34 @@ priv fn planned_op(
 ) -> PlannedDispatch {
     let op = model.ops[op_index]
     let _ = slot_sizes
+    let in_c4 = op.in_c_pad.to_u32() / 4u32
+    let out_c4 = op.out_c_pad.to_u32() / 4u32
+    let act_kind = op.act_kind.to_u32()
+    let epilogue_flags = op.epilogue_flags.to_u32()
+    let alpha_bits = std.f32.to_bits(op.alpha)
+    // v2 op specialization packing (no public struct changes):
+    //  - DWCONV_PARTIAL: IN_C4=total_c/4, OUT_C4=active_c/4, ACT_KIND=kernel_size,
+    //    ALPHA_BITS=clamp_max bits.
+    //  - SIMPLE_GATE: IN_C4=total_c/4, OUT_C4=(total_c/2)/4, other specs 0.
+    let p_in_c4 = in_c4
+    let p_out_c4 = out_c4
+    let p_act_kind = act_kind
+    let p_epilogue_flags = epilogue_flags
+    let p_alpha_bits = alpha_bits
+    if op.opcode == bsr_format.OP_DWCONV_PARTIAL {
+        let total = if op.total_c != 0u16 { op.total_c.to_u32() } else { op.in_c_pad.to_u32() }
+        p_in_c4 = total / 4u32
+        p_out_c4 = op.active_c.to_u32() / 4u32
+        p_act_kind = op.kernel_size.to_u32()
+        p_epilogue_flags = 0u32
+        p_alpha_bits = std.f32.to_bits(op.alpha)
+    } else if op.opcode == bsr_format.OP_SIMPLE_GATE {
+        p_in_c4 = op.in_c_pad.to_u32() / 4u32
+        p_out_c4 = op.out_c_pad.to_u32() / 4u32
+        p_act_kind = 0u32
+        p_epilogue_flags = 0u32
+        p_alpha_bits = 0u32
+    }
     PlannedDispatch {
         logical_op: op_index.to_u32(),
         stage: stage,
@@ -512,11 +557,11 @@ priv fn planned_op(
         weight_offset: weight_offset,
         bias_offset: bias_offset,
         aux_offset: aux_offset,
-        in_c4: op.in_c_pad.to_u32() / 4u32,
-        out_c4: op.out_c_pad.to_u32() / 4u32,
-        act_kind: op.act_kind.to_u32(),
-        epilogue_flags: op.epilogue_flags.to_u32(),
-        alpha_bits: std.f32.to_bits(op.alpha),
+        in_c4: p_in_c4,
+        out_c4: p_out_c4,
+        act_kind: p_act_kind,
+        epilogue_flags: p_epilogue_flags,
+        alpha_bits: p_alpha_bits,
         group_x: gx,
         group_y: gy,
         group_z: gz,
@@ -558,6 +603,15 @@ pub fn dispatch_grid(
     }
     if shader is .InputPreprocess {
         return (div_ceil(tile_w, 8u32), div_ceil(tile_h, 8u32), 1u32)
+    }
+    if shader is .DwConvPartial {
+        let total = if op.total_c != 0u16 { op.total_c.to_u32() } else { op.in_c_pad.to_u32() }
+        let z = if total < 4u32 { 1u32 } else { total / 4u32 }
+        return (div_ceil(tile_w, 8u32), div_ceil(tile_h, 8u32), z)
+    }
+    if shader is .SimpleGate {
+        let z = if op.out_c_pad < 4u16 { 1u32 } else { op.out_c_pad.to_u32() / 4u32 }
+        return (div_ceil(tile_w, 8u32), div_ceil(tile_h, 8u32), z)
     }
     if shader is .Conv1x1 {
         return (div_ceil(tile_w, 16u32), div_ceil(tile_h, 8u32), op.out_c_pad.to_u32() / 4u32)
@@ -602,14 +656,41 @@ pub fn plan_dispatch(
     // Reject OpDesc mode fields the current shaders do not implement instead of
     // silently executing them as default stride=1 / dilation=1 / groups=1 / zero-pad.
     for op in model.ops {
+        if op.input_fmt != bsr_format.INPUT_FMT_F16_NHWC {
+            fail .UnsupportedOpcode { opcode: op.opcode }
+        }
+        if op.opcode == bsr_format.OP_DWCONV_PARTIAL {
+            let total = if op.total_c != 0u16 { op.total_c.to_u64() } else { op.in_c_pad.to_u64() }
+            let active = op.active_c.to_u64()
+            let k = op.kernel_size.to_u64()
+            if total == 0u64 || (total % 8u64) != 0u64 || active == 0u64 ||
+               (active % 8u64) != 0u64 || active > total ||
+               (k != 5u64 && k != 7u64 && k != 9u64) {
+                fail .BadShape
+            }
+            if model.slots[op.in_slot0.to_u64()].channels_padded.to_u64() != total ||
+               model.slots[op.out_slot.to_u64()].channels_padded.to_u64() != total {
+                fail .BadShape
+            }
+            if op.weight_tid == bsr_format.NONE_ID || op.bias_tid == bsr_format.NONE_ID {
+                fail .BadShape
+            }
+            continue
+        }
+        if op.opcode == bsr_format.OP_SIMPLE_GATE {
+            let total = op.in_c_pad.to_u64()
+            if total == 0u64 || (total % 16u64) != 0u64 ||
+               model.slots[op.in_slot0.to_u64()].channels_padded.to_u64() != total ||
+               model.slots[op.out_slot.to_u64()].channels_padded.to_u64() != total / 2u64 {
+                fail .BadShape
+            }
+            continue
+        }
         if op.pad_mode != bsr_format.PAD_MODE_ZERO ||
            op.stride != 1u16 || op.dilation != 1u16 || op.groups != 1u16 {
             fail .UnsupportedOpcode { opcode: op.opcode }
         }
         if op.residual_scale != 0.0f32 && op.residual_scale != 1.0f32 {
-            fail .UnsupportedOpcode { opcode: op.opcode }
-        }
-        if op.input_fmt != bsr_format.INPUT_FMT_F16_NHWC {
             fail .UnsupportedOpcode { opcode: op.opcode }
         }
     }
@@ -702,7 +783,7 @@ pub fn plan_dispatch(
         let weight = if op.weight_tid == bsr_format.NONE_ID { NULL_OFFSET } else { model.tensors[op.weight_tid.to_u64()].offset }
         let bias = if op.bias_tid == bsr_format.NONE_ID { NULL_OFFSET } else { model.tensors[op.bias_tid.to_u64()].offset }
         let aux = if op.aux_param_tid == bsr_format.NONE_ID { NULL_OFFSET } else { model.tensors[op.aux_param_tid.to_u64()].offset }
-        let barrier = op.barrier_wait_mask != 0u32
+        let barrier = op_i > 0u64 || op.barrier_wait_mask != 0u32
 
         if op.opcode == bsr_format.OP_CONV3X3_WINOGRAD_F2X2 {
             if op.scratch_slot == bsr_format.NONE_ID || op.in_c_pad != op.out_c_pad ||

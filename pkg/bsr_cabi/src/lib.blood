@@ -1,9 +1,9 @@
 namespace bsr_cabi
 
-// Native C ABI implementation over pure `bsr_plan` + `bsr_cpu` + `bsr_vulkan`.
-// The public `bsr_*` wrappers live in pkg/bsr_vk_ffi/csrc/cabi_shim.c so only the
-// designated FFI package touches C memory/file I/O and the Blood cdylib trap guard.
-// These internal `bsr_native_*` exports are pure Blood + provided extern services.
+// Pure-Blood native C ABI implementation over `bsr_plan` + `bsr_cpu` + `bsr_vulkan`.
+// Public `bsr_*` entry points are Blood `@export`s; no C shim carries state, file I/O,
+// JSON or progress logic. Vulkan HAL access goes through `bsr_vk.VkSys`; raw pointers
+// provided by C callers are read/written through narrow `VkSys` memory helpers.
 
 const OK: i32 = 0i32
 const ERR_INVALID_ARGUMENT: i32 = -1i32
@@ -15,18 +15,55 @@ const ERR_OUT_OF_MEMORY: i32 = -8i32
 const ERR_UNSUPPORTED: i32 = -9i32
 const ERR_BUSY: i32 = -10i32
 const ERR_INVALID_HANDLE: i32 = -11i32
+const ERR_IO: i32 = -12i32
 const ERR_SELF_TEST: i32 = -13i32
+const ERR_CANCELLED: i32 = -14i32
 // Internal C<->Blood signal: a CPU fallback needs the original `.bsr` bytes, which were
-// dropped after a successful extmem-backed Vulkan load. The C shim reloads the file and
-// calls bsr_native_model_restore_blob() before retrying self-test.
+// dropped after a successful extmem-backed Vulkan load.
 const ERR_RELOAD_REQUIRED: i32 = -100i32
+
+@derive(Copy)
+struct EngineCfg {
+    backend: u32 = 0u32,
+    kernel_pref: u32 = 0u32,
+    precision: u32 = 0u32,
+    tile_size: u32 = 0u32,
+    alpha_policy: u32 = 0u32,
+    vram_budget: u64 = 0u64,
+    zero_copy: u32 = 0u32,
+    progress_fp: u64 = 0u64,
+    progress_user: u64 = 0u64,
+}
+
+@derive(Copy)
+struct UpscaleOptions {
+    tile_override: u32 = 0u32,
+    cancel_token: u64 = 0u64,
+    progress_override: bool = false,
+    progress_fp: u64 = 0u64,
+    progress_user: u64 = 0u64,
+}
+
+// Concrete CancelCheck layer for the C ABI: reads the lock-free C11 token in glue.c.
+pub layer CabiCancel: bsr_plan.CancelCheck needs { bsr_vk.CancelSys } {
+    fn is_cancelled(token: u64) -> bool {
+        if token == 0u64 { return false }
+        bsr_vk.cancel_token_is_cancelled(token)
+    }
+}
+
+struct CabiEngine {
+    cfg: EngineCfg,
+    cache_path: str,
+    models: Vec<u64>,
+}
 
 struct LoadedModel {
     blob: Vec<u8>,
     model: bsr_format.BsrModel,
     vk: Option<bsr_vulkan.Engine>,
-    backend: u32,       // 1 = CPU, 2 = Vulkan
-    precision: u32,     // 0 = F16, 1 = F32
+    backend: u32,
+    precision: u32,
     kernel_pref: u32,
     tile_size: u32,
     vram_budget_bytes: u64,
@@ -40,6 +77,91 @@ struct LoadedModel {
     model_path: str,
     pipeline_cache_in_bytes: u64,
     extmem_active: bool,
+    engine_handle: u64,
+    progress_fp: u64,
+    progress_user: u64,
+}
+
+// ---- Error + raw C memory helpers ------------------------------------------
+
+priv fn clear_error() needs { bsr_vk.VkSys } {
+    bsr_vk.error_clear()
+}
+
+priv fn set_error(msg: str) needs { bsr_vk.VkSys } {
+    let b = std.bytes.of_str(msg)
+    bsr_vk.error_set(b.view_of())
+}
+
+priv fn set_error_rc(what: str, rc: i32) needs { bsr_vk.VkSys } {
+    let b = std.text.Builder.new()
+    b.push_str(what)
+    b.push_str(" failed (status ")
+    b.push_i64(rc.to_i64())
+    b.push_str(")")
+    set_error(b.finish())
+}
+
+priv fn read_cstr_ptr(ptr: u64, max_len: u64) -> str needs { bsr_vk.VkSys } {
+    if ptr == 0u64 { return "" }
+    let n = bsr_vk.cstr_len_ptr(ptr, max_len)
+    if n == 0u64 { return "" }
+    let buf = Vec.zeroed_u8(n)
+    let _ = bsr_vk.mem_read(ptr, mut buf.view_of_mut())
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+priv fn read_bytes_ptr(ptr: u64, len: u64) -> Vec<u8> needs { bsr_vk.VkSys } {
+    let buf = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        let _ = bsr_vk.mem_read(ptr, mut buf.view_of_mut())
+    }
+    buf
+}
+
+priv fn write_u64_ptr(ptr: u64, v: u64) needs { bsr_vk.VkSys } {
+    if ptr != 0u64 {
+        let _ = bsr_vk.mem_write_u64(ptr, v)
+    }
+}
+
+priv fn write_i32_ptr(ptr: u64, v: i32) needs { bsr_vk.VkSys } {
+    if ptr != 0u64 {
+        let _ = bsr_vk.mem_write_i32(ptr, v)
+    }
+}
+
+priv fn parse_upscale_options(addr: u64) -> Option<UpscaleOptions> needs { bsr_vk.VkSys } {
+    if addr == 0u64 { return Option.Some(UpscaleOptions {}) }
+    let ssize = bsr_vk.mem_read_u32(addr)
+    if ssize < 32u32 { return Option.None }
+    let raw = Vec.zeroed_u8(32u64)
+    let dst = raw.view_of_mut()
+    let _ = bsr_vk.mem_read(addr, mut dst[0u64..32u64])
+    let r = raw.view_of()
+    let tile_override = std.bytes.load_u32_le(r, 4u64)
+    let cancel_token = std.bytes.load_u64_le(r, 8u64)
+    let pfp = std.bytes.load_u64_le(r, 16u64)
+    let puser = std.bytes.load_u64_le(r, 24u64)
+    Option.Some(UpscaleOptions {
+        tile_override: tile_override,
+        cancel_token: cancel_token,
+        progress_override: pfp != 0u64,
+        progress_fp: pfp,
+        progress_user: puser,
+    })
+}
+
+priv fn read_file_path(path: str) -> Option<Vec<u8>> needs { bsr_vk.VkSys } {
+    if path.len() == 0u64 { return Option.None }
+    let pb = std.bytes.of_str(path)
+    bsr_vk.file_read_all(pb.view_of())
+}
+
+priv fn write_file_path(path: str, data: [u8]) -> bool needs { bsr_vk.VkSys } {
+    if path.len() == 0u64 { return false }
+    let pb = std.bytes.of_str(path)
+    bsr_vk.write_file_raw(pb.view_of(), data) == 0i32
 }
 
 priv fn copy_bytes(src: [u8]) -> Vec<u8> {
@@ -51,6 +173,8 @@ priv fn copy_bytes(src: [u8]) -> Vec<u8> {
     }
     out
 }
+
+// ---- JSON + naming helpers -------------------------------------------------
 
 priv fn backend_name(b: u32) -> str {
     if b == 1u32 { return "cpu" }
@@ -104,18 +228,6 @@ priv fn parse_alpha(v: u32) -> Option<bsr_plan.AlphaPolicy> {
     Option.None
 }
 
-priv fn copy_out(s: str, mut out: [u8]) -> i32 {
-    let n = s.len()
-    let cap = out.len()
-    let limit = if n < cap { n } else { cap }
-    let i: u64 = 0u64
-    while i < limit {
-        out[i] = s.byte(i)
-        i += 1u64
-    }
-    n.to_i32()
-}
-
 priv fn build_info_json(m: LoadedModel) -> str {
     let t = std.text.trim(m.metadata_json)
     let b = std.text.Builder.new()
@@ -163,28 +275,30 @@ priv fn build_info_json(m: LoadedModel) -> str {
     b.finish()
 }
 
-@export("bsr_native_abi_version")
-pub fn native_abi_version() -> u32 {
-    1u32
-}
+// ---- Engine/model core -----------------------------------------------------
 
-priv fn create_impl(
+priv fn create_model_impl(
     blob: [u8],
     path: [u8],
     cache_in: [u8],
-    backend: u32,
-    kernel_pref: u32,
-    precision: u32,
-    tile_size: u32,
-    vram_budget: u64,
-    zero_copy: u32,
-    alpha_policy: u32,
+    cfg: EngineCfg,
+    engine_handle: u64,
     mut out_handle: u64,
     mut out_scale: u32,
     mut out_backend: u32,
     mut out_arch: u32,
     mut out_num_ops: u32,
-) -> i32 needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+) -> i32 needs { bsr_vk.VkSys } {
+    let backend = cfg.backend
+    let kernel_pref = cfg.kernel_pref
+    let precision = cfg.precision
+    let tile_size = cfg.tile_size
+    let vram_budget = cfg.vram_budget
+    let zero_copy = cfg.zero_copy
+    let alpha_policy = cfg.alpha_policy
+    let progress_fp = cfg.progress_fp
+    let progress_user = cfg.progress_user
+
     let .Some(_) = parse_backend(backend) else { return ERR_INVALID_ARGUMENT }
     let .Some(kernel_e) = parse_kernel(kernel_pref) else { return ERR_INVALID_ARGUMENT }
     let .Some(prec_e) = parse_precision(precision) else { return ERR_INVALID_ARGUMENT }
@@ -216,7 +330,7 @@ priv fn create_impl(
     let mut_extmem_active = false
     if backend == 0u32 || backend == 2u32 {
         if precision == 0u32 {
-            let cfg = bsr_plan.BloodsrConfig {
+            let bcfg = bsr_plan.BloodsrConfig {
                 backend: .Vulkan,
                 kernel_pref: kernel_e,
                 precision: prec_e,
@@ -227,7 +341,7 @@ priv fn create_impl(
                 progress: Option.None,
             }
             let made: Option<Option<bsr_vulkan.Engine>> = try {
-                let r = bsr_vulkan.create_engine_from_parsed(model, blob, pstr, cfg, cache_in)?
+                let r = bsr_vulkan.create_engine_from_parsed(model, blob, pstr, bcfg, cache_in)?
                 Option.Some(r)
             } catch {
                 _ => Option.None
@@ -236,8 +350,10 @@ priv fn create_impl(
                 .Some(opt) => {
                     match opt {
                         .Some(eng) => {
-                            mut_extmem_active = bsr_vulkan.engine_stats(eng).extmem_active != 0u8
-                            mut_vk = Option.Some(move eng)
+                            let mut_eng = eng
+                            bsr_vulkan.set_progress_target(mut mut_eng, progress_fp, progress_user)
+                            mut_extmem_active = bsr_vulkan.engine_stats(mut_eng).extmem_active != 0u8
+                            mut_vk = Option.Some(move mut_eng)
                             mut_selected = 2u32
                         }
                         .None => { if backend == 2u32 { return ERR_BACKEND_UNAVAILABLE } }
@@ -277,6 +393,9 @@ priv fn create_impl(
         model_path: pstr,
         pipeline_cache_in_bytes: if mut_selected == 2u32 { cache_in.len() } else { 0u64 },
         extmem_active: mut_extmem_active,
+        engine_handle: engine_handle,
+        progress_fp: progress_fp,
+        progress_user: progress_user,
     }
     // When Zone 2 embeds a driver canary, run it during load: a broken Vulkan/F16
     // driver automatically falls back to the CPU/F32 oracle before the model is exposed.
@@ -288,37 +407,82 @@ priv fn create_impl(
         _ => false
     }
     if has_canary {
-        let trc = self_test_loaded(mut lm, blob)
+        let mut_lm = lm
+        let trc = self_test_loaded(mut mut_lm, blob)
         if trc != OK {
-            match std.mem.replace<Option<bsr_vulkan.Engine>>(mut lm.vk, Option.None) {
+            match std.mem.replace<Option<bsr_vulkan.Engine>>(mut mut_lm.vk, Option.None) {
                 .Some(eng) => bsr_vulkan.destroy_engine(move eng),
                 .None => (),
             }
             return ERR_SELF_TEST
         }
-    }
-    // If load-time self-test fell back to CPU while the blob was dropped, retain it for inference.
-    if lm.backend == 1u32 && lm.blob.len() == 0u64 {
-        lm.blob = copy_bytes(blob)
-    }
-    let selected_backend = lm.backend
-    match std.hot.try_box_new_shared<LoadedModel>(move lm) {
-        .Ok(h) => {
-            out_handle = h
-            out_scale = scale
-            out_backend = selected_backend
-            out_arch = arch_id
-            out_num_ops = num_ops
-            OK
+        if mut_lm.backend == 1u32 && mut_lm.blob.len() == 0u64 {
+            mut_lm.blob = copy_bytes(blob)
         }
-        .Err(moved) => {
-            match moved.vk {
-                .Some(eng) => bsr_vulkan.destroy_engine(move eng),
-                .None => (),
+        let selected_backend = mut_lm.backend
+        match std.hot.try_box_new_shared<LoadedModel>(move mut_lm) {
+            .Ok(h) => {
+                out_handle = h
+                out_scale = scale
+                out_backend = selected_backend
+                out_arch = arch_id
+                out_num_ops = num_ops
+                OK
             }
-            ERR_OUT_OF_MEMORY
+            .Err(moved) => {
+                match moved.vk {
+                    .Some(eng) => bsr_vulkan.destroy_engine(move eng),
+                    .None => (),
+                }
+                ERR_OUT_OF_MEMORY
+            }
+        }
+    } else {
+        let selected_backend = lm.backend
+        match std.hot.try_box_new_shared<LoadedModel>(move lm) {
+            .Ok(h) => {
+                out_handle = h
+                out_scale = scale
+                out_backend = selected_backend
+                out_arch = arch_id
+                out_num_ops = num_ops
+                OK
+            }
+            .Err(moved) => {
+                match moved.vk {
+                    .Some(eng) => bsr_vulkan.destroy_engine(move eng),
+                    .None => (),
+                }
+                ERR_OUT_OF_MEMORY
+            }
         }
     }
+}
+
+priv fn save_pipeline_cache_to_path(handle: u64, path: str) needs { bsr_vk.VkSys } {
+    if path.len() == 0u64 || handle == 0u64 { return }
+    let got = std.hot.try_with_box<LoadedModel, Vec<u8>>(handle, |m| {
+        if m.vk is .Some(eng) {
+            bsr_vulkan.save_pipeline_cache(eng)
+        } else {
+            Vec.new<u8>()
+        }
+    })
+    match got {
+        .Some(data) => {
+            if data.len() > 0u64 {
+                let _ = write_file_path(path, data.view_of())
+            }
+        }
+        .None => (),
+    }
+}
+
+// ---- Native internal exports (kept for backward compatibility) -------------
+
+@export("bsr_native_abi_version")
+pub fn native_abi_version() -> u32 {
+    1u32
 }
 
 @export("bsr_native_model_create")
@@ -344,17 +508,26 @@ pub fn native_model_create(
     out_backend = 0u32
     out_arch = 0u32
     out_num_ops = 0u32
-    provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
-        create_impl(blob, path, cache_in, backend, kernel_pref, precision, tile_size, vram_budget,
-                    zero_copy, alpha_policy, mut out_handle, mut out_scale, mut out_backend,
-                    mut out_arch, mut out_num_ops)
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        let cfg = EngineCfg {
+            backend: backend,
+            kernel_pref: kernel_pref,
+            precision: precision,
+            tile_size: tile_size,
+            vram_budget: vram_budget,
+            zero_copy: zero_copy,
+            alpha_policy: alpha_policy,
+        }
+        create_model_impl(blob, path, cache_in, cfg, 0u64,
+                          mut out_handle, mut out_scale, mut out_backend,
+                          mut out_arch, mut out_num_ops)
     }
 }
 
 @export("bsr_native_model_destroy")
 pub fn native_model_destroy(handle: u64) -> i32 {
     if handle == 0u64 { return ERR_INVALID_HANDLE }
-    provide { bsr_vk_ffi.VkSys } {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
         match std.hot.try_box_claim<LoadedModel>(handle) {
             .Invalid => return ERR_INVALID_HANDLE,
             .Busy => return ERR_BUSY,
@@ -371,30 +544,37 @@ pub fn native_model_destroy(handle: u64) -> i32 {
             }
         }
         if !std.hot.try_box_drop<LoadedModel>(handle) { return ERR_INVALID_HANDLE }
+        0i32
     }
-    0i32
 }
 
 @export("bsr_native_model_info")
 pub fn native_model_info(handle: u64, mut out: [u8]) -> i32 {
     if handle == 0u64 { return ERR_INVALID_HANDLE }
     match std.hot.try_box_claim<LoadedModel>(handle) {
-        .Invalid => return ERR_INVALID_HANDLE,
-        .Busy => return ERR_BUSY,
+        .Invalid => ERR_INVALID_HANDLE,
+        .Busy => ERR_BUSY,
         .Claimed { value: initial } => {
             let m = initial
             let text = build_info_json(m)
             match std.hot.try_box_put<LoadedModel>(handle, move m) {
-                .Some(_) => return ERR_INVALID_HANDLE,
-                .None => (),
+                .Some(_) => ERR_INVALID_HANDLE,
+                .None => copy_out(text, mut out),
             }
-            copy_out(text, mut out)
         }
     }
 }
 
-priv fn emit_simple_progress(stage: u32, done: u32, total: u32, op_total: u32) needs { bsr_vk_ffi.CabiSys } {
-    bsr_vk_ffi.cabi_emit_progress(stage, done, total, 0u32, op_total, op_total)
+priv fn copy_out(s: str, mut out: [u8]) -> i32 {
+    let n = s.len()
+    let cap = out.len()
+    let limit = if n < cap { n } else { cap }
+    let i: u64 = 0u64
+    while i < limit {
+        out[i] = s.byte(i)
+        i += 1u64
+    }
+    n.to_i32()
 }
 
 priv fn rgba_input_to_rgb(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
@@ -432,7 +612,7 @@ priv fn canary_matches(actual: [u8], expected: [u8], max_mae_lsb: f32, max_abs_l
 priv fn run_vk_canary(
     mut m: LoadedModel,
     canary: bsr_plan.DriverCanary,
-) -> Option<Vec<u8>> needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+) -> Option<Vec<u8>> needs { bsr_vk.VkSys } {
     let eng_opt = std.mem.replace<Option<bsr_vulkan.Engine>>(mut m.vk, Option.None)
     match eng_opt {
         .Some(eng) => {
@@ -469,7 +649,7 @@ priv fn run_cpu_canary(
 
 /// Runs the Zone 2 driver canary; on a Vulkan/F16 failure falls back to the CPU/F32 oracle.
 /// `fallback_blob` supplies model bytes when the stored blob was dropped (extmem load).
-priv fn self_test_loaded(mut m: LoadedModel, fallback_blob: [u8]) -> i32 needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+priv fn self_test_loaded(mut m: LoadedModel, fallback_blob: [u8]) -> i32 needs { bsr_vk.VkSys } {
     let meta_bytes = std.bytes.of_str(m.metadata_json)
     let canary_opt: Option<bsr_plan.DriverCanary> = try {
         Option.Some(bsr_plan.parse_driver_canary_json(meta_bytes.view_of())?)
@@ -485,7 +665,7 @@ priv fn self_test_loaded(mut m: LoadedModel, fallback_blob: [u8]) -> i32 needs {
                 return OK
             }
         }
-        // A reloadable model whose blob was dropped asks the C shim to reload it first.
+        // A reloadable model whose blob was dropped asks the C wrapper to reload it first.
         if m.blob.len() == 0u64 && fallback_blob.len() == 0u64 {
             return ERR_RELOAD_REQUIRED
         }
@@ -510,13 +690,27 @@ priv fn self_test_loaded(mut m: LoadedModel, fallback_blob: [u8]) -> i32 needs {
     ERR_SELF_TEST
 }
 
+priv fn emit_simple_progress(
+    fp: u64,
+    user: u64,
+    stage: u32,
+    done: u32,
+    total: u32,
+    op_total: u32,
+) needs { bsr_vk.VkSys } {
+    if fp != 0u64 {
+        bsr_vk.progress_call(fp, stage, done, total, 0u32, op_total, op_total, user)
+    }
+}
+
 priv fn upscale_claimed(
     mut m: LoadedModel,
     rgba: [u8],
     width: u32,
     height: u32,
     mut out: [u8],
-) -> i32 needs { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+    opts: UpscaleOptions,
+) -> i32 needs { bsr_vk.VkSys, bsr_plan.CancelCheck } {
     let w64 = width.to_u64()
     let h64 = height.to_u64()
     let scale = m.scale.to_u64()
@@ -539,57 +733,73 @@ priv fn upscale_claimed(
             rgb.push(rgba[s + 2u64])
             pi += 1u64
         }
-        emit_simple_progress(bsr_plan.PROGRESS_PLAN, 0u32, 1u32, m.num_ops)
-        emit_simple_progress(bsr_plan.PROGRESS_PLAN, 1u32, 1u32, m.num_ops)
-        let r: Option<Vec<u8>> = try {
-            Option.Some(bsr_cpu.run_rgba8(m.model, m.blob.view_of(), rgb.view_of(), width, height)?)
-        } catch {
-            _ => Option.None
+        let call_pfp = if opts.progress_override { opts.progress_fp } else { m.progress_fp }
+        let call_puser = if opts.progress_override { opts.progress_user } else { m.progress_user }
+        emit_simple_progress(call_pfp, call_puser, bsr_plan.PROGRESS_PLAN, 0u32, 1u32, m.num_ops)
+        emit_simple_progress(call_pfp, call_puser, bsr_plan.PROGRESS_PLAN, 1u32, 1u32, m.num_ops)
+        let cpu_res: Result<Vec<u8>, bsr_cpu.CpuError> = try {
+            bsr_cpu.run_rgba8_cancelable(m.model, m.blob.view_of(), rgb.view_of(), width, height, opts.cancel_token)?
         }
-        let .Some(rgba_out) = r else { return ERR_BACKEND_FAILED }
+        let rgba_out = match cpu_res {
+            .Ok(v) => v,
+            .Err(e) => match e {
+                .Cancelled => return ERR_CANCELLED,
+                _ => return ERR_BACKEND_FAILED,
+            },
+        }
         if rgba_out.len() < out_need { return ERR_BACKEND_FAILED }
         let k: u64 = 0u64
         while k < out_need {
             out[k] = rgba_out[k]
             k += 1u64
         }
-        emit_simple_progress(bsr_plan.PROGRESS_TILE, 1u32, 1u32, m.num_ops)
-        emit_simple_progress(bsr_plan.PROGRESS_DONE, 1u32, 1u32, m.num_ops)
+        emit_simple_progress(call_pfp, call_puser, bsr_plan.PROGRESS_TILE, 1u32, 1u32, m.num_ops)
+        emit_simple_progress(call_pfp, call_puser, bsr_plan.PROGRESS_DONE, 1u32, 1u32, m.num_ops)
     } else {
         // Vulkan/GPU path writes the 2x RGBA8 output directly into the caller buffer.
         let eng_opt = std.mem.replace<Option<bsr_vulkan.Engine>>(mut m.vk, Option.None)
         match eng_opt {
             .Some(eng) => {
-                let run_ok: bool = try {
-                    let _rr = bsr_vulkan.run_engine_rgba8_into(
-                        mut eng, rgba, width, height, mut out, false, Option.None)?
-                    true
-                } catch {
-                    _ => false
+                let call_pfp = if opts.progress_override { opts.progress_fp } else { m.progress_fp }
+                let call_puser = if opts.progress_override { opts.progress_user } else { m.progress_user }
+                bsr_vulkan.set_progress_target(mut eng, call_pfp, call_puser)
+                let vk_res: Result<bsr_vulkan.RunTiming, bsr_vulkan.EngineError> = try {
+                    bsr_vulkan.run_engine_rgba8_into_cancelable(
+                        mut eng, rgba, width, height, mut out, false, Option.None,
+                        opts.tile_override, opts.cancel_token)?
                 }
+                // Restore engine-default progress even on cancellation/failure.
+                bsr_vulkan.set_progress_target(mut eng, m.progress_fp, m.progress_user)
                 m.vk = Option.Some(move eng)
-                if !run_ok { return ERR_BACKEND_FAILED }
+                match vk_res {
+                    .Ok(_) => (),
+                    .Err(e) => match e {
+                        .Cancelled => return ERR_CANCELLED,
+                        _ => return ERR_BACKEND_FAILED,
+                    },
+                }
             }
             .None => return ERR_BACKEND_FAILED,
         }
     }
 
+    let out_w64 = out_w
+    let out_h64 = out_h
     if m.alpha_policy == 1u32 {
         let oy: u64 = 0u64
-        while oy < out_h {
+        while oy < out_h64 {
             let sy = oy / scale
             let ox: u64 = 0u64
-            while ox < out_w {
+            while ox < out_w64 {
                 let sx = ox / scale
                 let src_a = (sy * w64 + sx) * 4u64 + 3u64
-                let dst_a = (oy * out_w + ox) * 4u64 + 3u64
+                let dst_a = (oy * out_w64 + ox) * 4u64 + 3u64
                 out[dst_a] = rgba[src_a]
                 ox += 1u64
             }
             oy += 1u64
         }
     }
-    // Opaque policy: shaders and bsr_cpu already write alpha = 255, no rewrite pass needed.
     0i32
 }
 
@@ -609,13 +819,13 @@ pub fn native_model_upscale(
     let h64 = height.to_u64()
     if rgba.len() < w64 * h64 * 4u64 { return ERR_INVALID_ARGUMENT }
 
-    provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+    provide { bsr_vk.NativeVk, bsr_vk.NativeCancel, bsr_vk.Platform, CabiCancel, std.Unsafe } {
         match std.hot.try_box_claim<LoadedModel>(handle) {
             .Invalid => ERR_INVALID_HANDLE,
             .Busy => ERR_BUSY,
             .Claimed { value: initial } => {
                 let m = initial
-                let rc = upscale_claimed(mut m, rgba, width, height, mut out)
+                let rc = upscale_claimed(mut m, rgba, width, height, mut out, UpscaleOptions {})
                 match std.hot.try_box_put<LoadedModel>(handle, move m) {
                     .Some(_) => ERR_INVALID_HANDLE,
                     .None => rc,
@@ -625,12 +835,11 @@ pub fn native_model_upscale(
     }
 }
 
-
 @export("bsr_native_model_self_test")
 pub fn native_model_self_test(handle: u64) -> i32 {
     if handle == 0u64 { return ERR_INVALID_HANDLE }
     let empty: Vec<u8> = Vec.new<u8>()
-    provide { bsr_vk_ffi.VkSys, bsr_vk_ffi.CabiSys } {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
         match std.hot.try_box_claim<LoadedModel>(handle) {
             .Invalid => ERR_INVALID_HANDLE,
             .Busy => ERR_BUSY,
@@ -646,7 +855,6 @@ pub fn native_model_self_test(handle: u64) -> i32 {
     }
 }
 
-/// Restores the full `.bsr` bytes for a model whose blob was dropped after an extmem load.
 @export("bsr_native_model_restore_blob")
 pub fn native_model_restore_blob(handle: u64, blob: [u8]) -> i32 {
     if handle == 0u64 { return ERR_INVALID_HANDLE }
@@ -677,7 +885,6 @@ pub fn native_model_restore_blob(handle: u64, blob: [u8]) -> i32 {
     }
 }
 
-/// Returns the live resolved backend (1 = CPU, 2 = Vulkan, 0 = none).
 @export("bsr_native_model_backend")
 pub fn native_model_backend(handle: u64) -> u32 {
     if handle == 0u64 { return 0u32 }
@@ -695,15 +902,13 @@ pub fn native_model_backend(handle: u64) -> u32 {
     }
 }
 
-/// Copies the current Vulkan pipeline cache bytes into `out`; returns the required byte
-/// length (snprintf-style: probe with an empty slice when out.len() is 0).
 @export("bsr_native_model_save_pipeline_cache")
 pub fn native_model_save_pipeline_cache(handle: u64, mut out: [u8]) -> i32 {
     if handle == 0u64 { return ERR_INVALID_HANDLE }
-    provide { bsr_vk_ffi.VkSys } {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
         match std.hot.try_box_claim<LoadedModel>(handle) {
-            .Invalid => ERR_INVALID_HANDLE,
-            .Busy => ERR_BUSY,
+            .Invalid => return ERR_INVALID_HANDLE,
+            .Busy => return ERR_BUSY,
             .Claimed { value: initial } => {
                 let m = initial
                 let data: Vec<u8> = if m.vk is .Some(eng) {
@@ -729,9 +934,530 @@ pub fn native_model_save_pipeline_cache(handle: u64, mut out: [u8]) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public C ABI symbols (allowlisted by Blood's cdylib version script)
-// ---------------------------------------------------------------------------
+// ---- Public C ABI (`sdk/c_abi/bloodsr.h`) ----------------------------------
+
+priv fn engine_create_impl(config_addr: u64, status_addr: u64) -> u64 needs { bsr_vk.VkSys } {
+    clear_error()
+    let cfg = EngineCfg {}
+    let mut_backend = cfg.backend
+    let mut_kernel = cfg.kernel_pref
+    let mut_precision = cfg.precision
+    let mut_tile = cfg.tile_size
+    let mut_alpha = cfg.alpha_policy
+    let mut_vram = cfg.vram_budget
+    let mut_zero_copy = cfg.zero_copy
+    let mut_progress_fp = cfg.progress_fp
+    let mut_progress_user = cfg.progress_user
+    let mut_cache_path = ""
+    if config_addr != 0u64 {
+        let ssize = bsr_vk.mem_read_u32(config_addr)
+        if ssize < 24u32 {
+            set_error("invalid BsrConfig.struct_size")
+            write_i32_ptr(status_addr, ERR_INVALID_ARGUMENT)
+            return 0u64
+        }
+        let copy: u64 = if ssize.to_u64() < 64u64 { ssize.to_u64() } else { 64u64 }
+        let raw = Vec.zeroed_u8(64u64)
+        let raw_dst = raw.view_of_mut()
+        let _ = bsr_vk.mem_read(config_addr, mut raw_dst[0u64..copy])
+        let r = raw.view_of()
+        mut_backend = std.bytes.load_u32_le(r, 4u64)
+        mut_kernel = std.bytes.load_u32_le(r, 8u64)
+        mut_precision = std.bytes.load_u32_le(r, 12u64)
+        mut_tile = std.bytes.load_u32_le(r, 16u64)
+        mut_alpha = std.bytes.load_u32_le(r, 20u64)
+        mut_vram = std.bytes.load_u64_le(r, 24u64)
+        mut_zero_copy = std.bytes.load_u32_le(r, 32u64)
+        mut_progress_fp = std.bytes.load_u64_le(r, 40u64)
+        mut_progress_user = std.bytes.load_u64_le(r, 48u64)
+        let cache_ptr = std.bytes.load_u64_le(r, 56u64)
+        if cache_ptr != 0u64 {
+            mut_cache_path = read_cstr_ptr(cache_ptr, 65536u64)
+        }
+    }
+    if mut_backend > 2u32 || mut_kernel > 4u32 || mut_precision > 1u32 || mut_alpha > 1u32 {
+        set_error("invalid BsrConfig enum value")
+        write_i32_ptr(status_addr, ERR_INVALID_ARGUMENT)
+        return 0u64
+    }
+    let out_cfg = EngineCfg {
+        backend: mut_backend,
+        kernel_pref: mut_kernel,
+        precision: mut_precision,
+        tile_size: mut_tile,
+        alpha_policy: mut_alpha,
+        vram_budget: mut_vram,
+        zero_copy: mut_zero_copy,
+        progress_fp: mut_progress_fp,
+        progress_user: mut_progress_user,
+    }
+    let eng = CabiEngine {
+        cfg: out_cfg,
+        cache_path: mut_cache_path,
+        models: Vec.new<u64>(),
+    }
+    match std.hot.try_box_new_shared<CabiEngine>(move eng) {
+        .Ok(h) => {
+            write_i32_ptr(status_addr, OK)
+            h
+        }
+        .Err(moved) => {
+            let _ = moved
+            set_error("out of memory allocating engine")
+            write_i32_ptr(status_addr, ERR_OUT_OF_MEMORY)
+            0u64
+        }
+    }
+}
+
+@export("bsr_engine_create")
+pub fn public_engine_create(config_addr: u64, status_addr: u64) -> u64 {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        engine_create_impl(config_addr, status_addr)
+    }
+}
+
+priv fn read_optional_file(path: str) -> Vec<u8> needs { bsr_vk.VkSys } {
+    if path.len() == 0u64 { return Vec.new<u8>() }
+    match read_file_path(path) {
+        .Some(v) => v,
+        .None => Vec.new<u8>(),
+    }
+}
+
+priv fn load_model_in_engine(
+    engine_handle: u64,
+    blob: [u8],
+    path_str: str,
+) -> (u64, i32) needs { bsr_vk.VkSys } {
+    let path_bytes = std.bytes.of_str(path_str)
+    let r = std.hot.try_box_claim<CabiEngine>(engine_handle)
+    match r {
+        .Invalid => {
+            set_error("invalid engine handle")
+            (0u64, ERR_INVALID_HANDLE)
+        }
+        .Busy => {
+            set_error("engine is busy")
+            (0u64, ERR_BUSY)
+        }
+        .Claimed { value: initial } => {
+            let e = initial
+            let cfg = e.cfg
+            let cache_path = e.cache_path.clone()
+            let cache_in: Vec<u8> = read_optional_file(cache_path)
+            let mut_handle: u64 = 0u64
+            let mut_scale: u32 = 0u32
+            let mut_backend: u32 = 0u32
+            let mut_arch: u32 = 0u32
+            let mut_num_ops: u32 = 0u32
+            let rc = create_model_impl(blob, path_bytes.view_of(), cache_in.view_of(), cfg,
+                                       engine_handle, mut mut_handle, mut mut_scale,
+                                       mut mut_backend, mut mut_arch, mut mut_num_ops)
+            if rc == OK && mut_handle != 0u64 {
+                e.models.push(mut_handle)
+                match std.hot.try_box_put<CabiEngine>(engine_handle, move e) {
+                    .Some(_) => {
+                        set_error("invalid engine handle")
+                        return (0u64, ERR_INVALID_HANDLE)
+                    }
+                    .None => (),
+                }
+                save_pipeline_cache_to_path(mut_handle, cache_path)
+                (mut_handle, OK)
+            } else {
+                match std.hot.try_box_put<CabiEngine>(engine_handle, move e) {
+                    .Some(_) => {
+                        set_error("invalid engine handle")
+                        return (0u64, ERR_INVALID_HANDLE)
+                    }
+                    .None => (),
+                }
+                if rc == OK {
+                    set_error("model load returned an empty handle")
+                    (0u64, ERR_BACKEND_FAILED)
+                } else {
+                    (0u64, rc)
+                }
+            }
+        }
+    }
+}
+
+@export("bsr_model_load_memory")
+pub fn public_model_load_memory(
+    engine: u64,
+    data_addr: u64,
+    len: u64,
+    out_model_addr: u64,
+) -> i32 {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        clear_error()
+        write_u64_ptr(out_model_addr, 0u64)
+        if engine == 0u64 || data_addr == 0u64 || len == 0u64 || out_model_addr == 0u64 {
+            set_error("invalid argument to bsr_model_load_memory")
+            return ERR_INVALID_ARGUMENT
+        }
+        let blob = read_bytes_ptr(data_addr, len)
+        let (handle, rc) = load_model_in_engine(engine, blob.view_of(), "")
+        if rc != OK {
+            set_error_rc("model load", rc)
+            return rc
+        }
+        write_u64_ptr(out_model_addr, handle)
+        OK
+    }
+}
+
+@export("bsr_model_load_file")
+pub fn public_model_load_file(engine: u64, path_addr: u64, out_model_addr: u64) -> i32 {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        clear_error()
+        write_u64_ptr(out_model_addr, 0u64)
+        if engine == 0u64 || path_addr == 0u64 || out_model_addr == 0u64 {
+            set_error("invalid argument to bsr_model_load_file")
+            return ERR_INVALID_ARGUMENT
+        }
+        let path = read_cstr_ptr(path_addr, 65536u64)
+        if path.len() == 0u64 {
+            set_error("invalid argument to bsr_model_load_file")
+            return ERR_INVALID_ARGUMENT
+        }
+        let blob_opt = read_file_path(path)
+        match blob_opt {
+            .Some(blob) => {
+                let (handle, rc) = load_model_in_engine(engine, blob.view_of(), path)
+                if rc != OK {
+                    set_error_rc("model load", rc)
+                    return rc
+                }
+                write_u64_ptr(out_model_addr, handle)
+                OK
+            }
+            .None => {
+                let b = std.text.Builder.new()
+                b.push_str("cannot read model file '")
+                b.push_str(path)
+                b.push_str("'")
+                set_error(b.finish())
+                ERR_IO
+            }
+        }
+    }
+}
+
+@export("bsr_model_info_json")
+pub fn public_model_info_json(model_handle: u64, out_addr: u64, out_cap: u64) -> i32 {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        clear_error()
+        if model_handle == 0u64 {
+            set_error("invalid model handle")
+            return ERR_INVALID_HANDLE
+        }
+        match std.hot.try_box_claim<LoadedModel>(model_handle) {
+            .Invalid => {
+                set_error("invalid model handle")
+                ERR_INVALID_HANDLE
+            }
+            .Busy => {
+                set_error("model is busy")
+                ERR_BUSY
+            }
+            .Claimed { value: initial } => {
+                let m = initial
+                let text = build_info_json(m)
+                match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                    .Some(_) => {
+                        set_error("invalid model handle")
+                        ERR_INVALID_HANDLE
+                    }
+                    .None => {
+                        let need = text.len()
+                        if out_addr != 0u64 && out_cap >= need + 1u64 {
+                            let buf = Vec.zeroed_u8(need + 1u64)
+                            let i: u64 = 0u64
+                            while i < need {
+                                buf[i] = text.byte(i)
+                                i += 1u64
+                            }
+                            let _ = bsr_vk.mem_write(out_addr, buf.view_of())
+                        }
+                        need.to_i32()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@export("bsr_self_test")
+pub fn public_self_test(engine: u64, model_handle: u64) -> i32 {
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        clear_error()
+        if engine == 0u64 || model_handle == 0u64 {
+            set_error("invalid argument to bsr_self_test")
+            return ERR_INVALID_ARGUMENT
+        }
+        match std.hot.try_box_claim<LoadedModel>(model_handle) {
+            .Invalid => {
+                set_error("invalid argument to bsr_self_test")
+                ERR_INVALID_ARGUMENT
+            }
+            .Busy => {
+                set_error("model is busy")
+                ERR_BUSY
+            }
+            .Claimed { value: initial } => {
+                let m = initial
+                if m.engine_handle != engine {
+                    match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    set_error("invalid argument to bsr_self_test")
+                    return ERR_INVALID_ARGUMENT
+                }
+                let empty: Vec<u8> = Vec.new<u8>()
+                let mut_rc = self_test_loaded(mut m, empty.view_of())
+                if mut_rc == ERR_RELOAD_REQUIRED {
+                    // Model loaded with extmem dropped Zone 1 from RAM; reload the file for CPU fallback.
+                    let reloaded: Option<Vec<u8>> = if m.model_path.len() > 0u64 { read_file_path(m.model_path) } else { Option.None }
+                    match reloaded {
+                        .Some(blob) => {
+                            let valid = try {
+                                let _ = bsr_format.parse_model(blob.view_of())?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                            if !valid {
+                                mut_rc = ERR_PARSE
+                            } else {
+                                m.blob = copy_bytes(blob.view_of())
+                                mut_rc = self_test_loaded(mut m, blob.view_of())
+                            }
+                        }
+                        .None => {
+                            set_error("failed to reload model file for CPU fallback")
+                            mut_rc = ERR_IO
+                        }
+                    }
+                }
+                let put_rc = std.hot.try_box_put<LoadedModel>(model_handle, move m).is_some()
+                if put_rc {
+                    set_error("invalid model handle")
+                    return ERR_INVALID_HANDLE
+                }
+                if mut_rc != OK {
+                    if mut_rc == ERR_SELF_TEST {
+                        set_error("driver canary self-test failed")
+                    } else {
+                        set_error_rc("self test", mut_rc)
+                    }
+                    mut_rc
+                } else {
+                    OK
+                }
+            }
+        }
+    }
+}
+
+@export("bsr_upscale_rgba8")
+pub fn public_upscale_rgba8(
+    engine: u64,
+    model_handle: u64,
+    rgba_in_addr: u64,
+    width: u32,
+    height: u32,
+    rgba_out_addr: u64,
+    out_cap: u64,
+    out_width_addr: u64,
+    out_height_addr: u64,
+) -> i32 {
+    public_upscale_rgba8_ex(engine, model_handle, rgba_in_addr, width, height,
+        rgba_out_addr, out_cap, out_width_addr, out_height_addr, 0u64)
+}
+
+@export("bsr_upscale_rgba8_ex")
+pub fn public_upscale_rgba8_ex(
+    engine: u64,
+    model_handle: u64,
+    rgba_in_addr: u64,
+    width: u32,
+    height: u32,
+    rgba_out_addr: u64,
+    out_cap: u64,
+    out_width_addr: u64,
+    out_height_addr: u64,
+    options_addr: u64,
+) -> i32 {
+    provide { bsr_vk.NativeVk, bsr_vk.NativeCancel, bsr_vk.Platform, CabiCancel, std.Unsafe } {
+        clear_error()
+        if engine == 0u64 || model_handle == 0u64 || rgba_in_addr == 0u64 ||
+           width == 0u32 || height == 0u32 {
+            set_error("invalid argument to bsr_upscale_rgba8_ex")
+            return ERR_INVALID_ARGUMENT
+        }
+        let opts_opt = parse_upscale_options(options_addr)
+        let .Some(opts) = opts_opt else {
+            set_error("invalid BsrUpscaleOptions.struct_size")
+            return ERR_INVALID_ARGUMENT
+        }
+        match std.hot.try_box_claim<LoadedModel>(model_handle) {
+            .Invalid => {
+                set_error("invalid argument to bsr_upscale_rgba8_ex")
+                ERR_INVALID_ARGUMENT
+            }
+            .Busy => {
+                set_error("model is busy")
+                ERR_BUSY
+            }
+            .Claimed { value: initial } => {
+                let m = initial
+                if m.engine_handle != engine {
+                    match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    set_error("invalid argument to bsr_upscale_rgba8_ex")
+                    return ERR_INVALID_ARGUMENT
+                }
+                let in_w = width.to_u64()
+                let in_h = height.to_u64()
+                let scale = if m.scale == 0u32 { 1u64 } else { m.scale.to_u64() }
+                if in_w > 65535u64 || in_h > 65535u64 ||
+                   in_w > 4294967295u64 / scale || in_h > 4294967295u64 / scale {
+                    match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    set_error("input dimensions out of range")
+                    return ERR_INVALID_ARGUMENT
+                }
+                let ow = (in_w * scale).to_u32()
+                let oh = (in_h * scale).to_u32()
+                if out_width_addr != 0u64 { let _ = bsr_vk.mem_write_u32(out_width_addr, ow) }
+                if out_height_addr != 0u64 { let _ = bsr_vk.mem_write_u32(out_height_addr, oh) }
+                let in_bytes = in_w * in_h * 4u64
+                let out_bytes = ow.to_u64() * oh.to_u64() * 4u64
+                if rgba_out_addr == 0u64 || out_cap < out_bytes {
+                    match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    let b = std.text.Builder.new()
+                    b.push_str("output buffer too small: need ")
+                    b.push_u64(out_bytes)
+                    b.push_str(" bytes for ")
+                    b.push_u64(ow.to_u64())
+                    b.push_str("x")
+                    b.push_u64(oh.to_u64())
+                    set_error(b.finish())
+                    return ERR_OUTPUT_TOO_SMALL
+                }
+                // Pre-cancel check before copying input or entering the backend.
+                if opts.cancel_token != 0u64 &&
+                   bsr_plan.CancelCheck.is_cancelled(opts.cancel_token) {
+                    match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                        .Some(_) => (),
+                        .None => (),
+                    }
+                    set_error("upscale cancelled")
+                    return ERR_CANCELLED
+                }
+                let rgba_in = read_bytes_ptr(rgba_in_addr, in_bytes)
+                let out = Vec.zeroed_u8(out_bytes)
+                let mut_rc = upscale_claimed(mut m, rgba_in.view_of(), width, height,
+                    mut out.view_of_mut(), opts)
+                match std.hot.try_box_put<LoadedModel>(model_handle, move m) {
+                    .Some(_) => {
+                        set_error("invalid model handle")
+                        return ERR_INVALID_HANDLE
+                    }
+                    .None => (),
+                }
+                if mut_rc == ERR_CANCELLED {
+                    set_error("upscale cancelled")
+                    return ERR_CANCELLED
+                }
+                if mut_rc != OK {
+                    set_error_rc("upscale", mut_rc)
+                    return mut_rc
+                }
+                let _ = bsr_vk.mem_write(rgba_out_addr, out.view_of())
+                OK
+            }
+        }
+    }
+}
+
+@export("bsr_cancel_token_create")
+pub fn public_cancel_token_create() -> u64 {
+    provide { bsr_vk.NativeCancel, bsr_vk.Platform, std.Unsafe } {
+        bsr_vk.cancel_token_create()
+    }
+}
+
+@export("bsr_cancel_token_cancel")
+pub fn public_cancel_token_cancel(token: u64) {
+    provide { bsr_vk.NativeCancel, bsr_vk.Platform, std.Unsafe } {
+        bsr_vk.cancel_token_cancel(token)
+    }
+}
+
+@export("bsr_cancel_token_is_cancelled")
+pub fn public_cancel_token_is_cancelled(token: u64) -> i32 {
+    provide { bsr_vk.NativeCancel, bsr_vk.Platform, std.Unsafe } {
+        if bsr_vk.cancel_token_is_cancelled(token) { 1i32 } else { 0i32 }
+    }
+}
+
+@export("bsr_cancel_token_reset")
+pub fn public_cancel_token_reset(token: u64) {
+    provide { bsr_vk.NativeCancel, bsr_vk.Platform, std.Unsafe } {
+        bsr_vk.cancel_token_reset(token)
+    }
+}
+
+@export("bsr_cancel_token_destroy")
+pub fn public_cancel_token_destroy(token: u64) {
+    provide { bsr_vk.NativeCancel, bsr_vk.Platform, std.Unsafe } {
+        bsr_vk.cancel_token_destroy(token)
+    }
+}
+
+@export("bsr_destroy")
+pub fn public_destroy(engine: u64) {
+    if engine == 0u64 { return }
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        clear_error()
+        let models = match std.hot.try_box_claim<CabiEngine>(engine) {
+            .Invalid => return,
+            .Busy => return,
+            .Claimed { value: initial } => {
+                let e = initial
+                let taken = std.mem.replace<Vec<u64>>(mut e.models, Vec.new<u64>())
+                match std.hot.try_box_put<CabiEngine>(engine, move e) {
+                    .Some(_) => return,
+                    .None => (),
+                }
+                taken
+            }
+        }
+        let _ = std.hot.try_box_drop<CabiEngine>(engine)
+        let i: u64 = 0u64
+        while i < models.len() {
+            let mh = models[i]
+            if mh != 0u64 {
+                let _ = native_model_destroy(mh)
+            }
+            i += 1u64
+        }
+    }
+}
+
+// ---- Remaining public symbols ----------------------------------------------
 
 @export("bsr_abi_version")
 pub fn public_abi_version() -> u32 {
@@ -740,60 +1466,7 @@ pub fn public_abi_version() -> u32 {
 
 @export("bsr_last_error")
 pub fn public_last_error() -> u64 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_last_error()
-    }
-}
-
-@export("bsr_engine_create")
-pub fn public_engine_create(config: u64, out_status: u64) -> u64 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_engine_create(config, out_status)
-    }
-}
-
-@export("bsr_model_load_memory")
-pub fn public_model_load_memory(engine: u64, data: u64, len: u64, out_model: u64) -> i32 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_model_load_memory(engine, data, len, out_model)
-    }
-}
-
-@export("bsr_model_load_file")
-pub fn public_model_load_file(engine: u64, path: u64, out_model: u64) -> i32 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_model_load_file(engine, path, out_model)
-    }
-}
-
-@export("bsr_model_info_json")
-pub fn public_model_info_json(model: u64, out: u64, out_cap: u64) -> i32 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_model_info_json(model, out, out_cap)
-    }
-}
-
-@export("bsr_self_test")
-pub fn public_self_test(engine: u64, model: u64) -> i32 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_self_test(engine, model)
-    }
-}
-
-@export("bsr_upscale_rgba8")
-pub fn public_upscale_rgba8(
-    engine: u64, model: u64, rgba_in: u64, width: u32, height: u32,
-    rgba_out: u64, out_cap: u64, out_width: u64, out_height: u64,
-) -> i32 {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_upscale_rgba8(engine, model, rgba_in, width, height,
-                                           rgba_out, out_cap, out_width, out_height)
-    }
-}
-
-@export("bsr_destroy")
-pub fn public_destroy(engine: u64) {
-    provide { bsr_vk_ffi.CabiSys } {
-        bsr_vk_ffi.cabi_shim_destroy(engine)
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        bsr_vk.error_ptr()
     }
 }

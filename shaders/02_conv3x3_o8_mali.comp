@@ -1,0 +1,117 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// ARM Mali fast path (no shared weights): direct 3x3 convolution, 8 output
+// channels per thread, 2x1 horizontal spatial register tile, FP32 accumulation,
+// streamed weights through a readonly restrict BDA view.
+// Weight layout: LAYOUT_CONV3X3_O8_HW_I4_4I8O -> [O/8][3][3][I/4][4_in][8_out] FP16.
+// Dispatch: ceil(W / 16), ceil(H / 8), OUT_C4 / 2
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void accum_direct(
+    vec4 p0, vec4 p1, BufF16Vec4RO wsrc, uint wi,
+    inout vec4 a0, inout vec4 a1, inout vec4 b0, inout vec4 b1
+) {
+    vec4 w0 = vec4(wsrc.v[wi + 0u]);
+    vec4 w1 = vec4(wsrc.v[wi + 1u]);
+    a0 = fma(vec4(p0.x), w0, a0);
+    b0 = fma(vec4(p0.x), w1, b0);
+    a1 = fma(vec4(p1.x), w0, a1);
+    b1 = fma(vec4(p1.x), w1, b1);
+
+    w0 = vec4(wsrc.v[wi + 2u]);
+    w1 = vec4(wsrc.v[wi + 3u]);
+    a0 = fma(vec4(p0.y), w0, a0);
+    b0 = fma(vec4(p0.y), w1, b0);
+    a1 = fma(vec4(p1.y), w0, a1);
+    b1 = fma(vec4(p1.y), w1, b1);
+
+    w0 = vec4(wsrc.v[wi + 4u]);
+    w1 = vec4(wsrc.v[wi + 5u]);
+    a0 = fma(vec4(p0.z), w0, a0);
+    b0 = fma(vec4(p0.z), w1, b0);
+    a1 = fma(vec4(p1.z), w0, a1);
+    b1 = fma(vec4(p1.z), w1, b1);
+
+    w0 = vec4(wsrc.v[wi + 6u]);
+    w1 = vec4(wsrc.v[wi + 7u]);
+    a0 = fma(vec4(p0.w), w0, a0);
+    b0 = fma(vec4(p0.w), w1, b0);
+    a1 = fma(vec4(p1.w), w0, a1);
+    b1 = fma(vec4(p1.w), w1, b1);
+}
+
+void store_pair(
+    vec4 pa, vec4 pb, uint px, uint py, uint oc4a, uint oc4b, uint out_c4,
+    float alpha, BufF16Vec4WO dst
+) {
+    if (px >= pc.width || py >= pc.height) return;
+    uint base = (py * pc.width + px) * out_c4 + oc4a;
+    vec4 v0 = apply_activation(pa, oc4a);
+    vec4 v1 = apply_activation(pb, oc4b);
+    if ((EPILOGUE_FLAGS & EPI_SPAN_SYM_ATTN) != 0u) {
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
+        vec4 s0 = vec4(src1.v[base]);
+        vec4 s1 = vec4(src1.v[base + 1u]);
+        vec4 m0 = (vec4(1.0) / (vec4(1.0) + exp(-v0))) + vec4(alpha);
+        vec4 m1 = (vec4(1.0) / (vec4(1.0) + exp(-v1))) + vec4(alpha);
+        v0 = (v0 + s0) * m0;
+        v1 = (v1 + s1) * m1;
+    } else if ((EPILOGUE_FLAGS & EPI_ADD_SRC1) != 0u) {
+        BufF16Vec4RO src1 = BufF16Vec4RO(pc.src1_ptr);
+        v0 += vec4(src1.v[base]);
+        v1 += vec4(src1.v[base + 1u]);
+    }
+    dst.v[base] = f16vec4(v0);
+    dst.v[base + 1u] = f16vec4(v1);
+}
+
+void main() {
+    uint ox0 = gl_GlobalInvocationID.x * 2u;
+    uint oy = gl_GlobalInvocationID.y;
+    uint oc8 = gl_GlobalInvocationID.z;
+    uint out_c4 = OUT_C4;
+    if (ox0 >= pc.width || oy >= pc.height || oc8 >= out_c4 / 2u) return;
+
+    BufF16Vec4RO src0 = BufF16Vec4RO(pc.src0_ptr);
+    BufF16Vec4RO wsrc = BufF16Vec4RO(
+        pc.weight_ptr + uint64_t(oc8) * uint64_t(9u * IN_C4) * 64ul);
+    BufF16Vec4WO dst  = BufF16Vec4WO(pc.dst_ptr);
+    BufF32Vec4RO bias_buf = BufF32Vec4RO(pc.bias_ptr);
+
+    uint oc4a = oc8 * 2u;
+    uint oc4b = oc4a + 1u;
+    vec4 ba = (pc.bias_ptr != 0ul) ? bias_buf.v[oc4a] : vec4(0.0);
+    vec4 bb = (pc.bias_ptr != 0ul) ? bias_buf.v[oc4b] : vec4(0.0);
+
+    vec4 a0 = ba, b0 = bb;
+    vec4 a1 = ba, b1 = bb;
+    int W = int(pc.width);
+    int H = int(pc.height);
+
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        int iy = int(oy) + int(ky) - 1;
+        bool y_ok = (iy >= 0 && iy < H);
+        uint row_base = uint(max(iy, 0)) * pc.width;
+        uint wi_ky = (ky * 3u) * IN_C4 * 8u;
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            int ix0 = int(ox0) + int(kx) - 1;
+            int ix1 = ix0 + 1;
+            bool x0_ok = (ix0 >= 0 && ix0 < W);
+            bool x1_ok = (ix1 >= 0 && ix1 < W);
+            uint idx0 = (row_base + uint(max(ix0, 0))) * IN_C4;
+            uint idx1 = (row_base + uint(max(ix1, 0))) * IN_C4;
+            uint wi0 = wi_ky + kx * IN_C4 * 8u;
+            for (uint ic4 = 0u; ic4 < IN_C4; ++ic4) {
+                vec4 p0 = (y_ok && x0_ok) ? vec4(src0.v[idx0 + ic4]) : vec4(0.0);
+                vec4 p1 = (y_ok && x1_ok) ? vec4(src0.v[idx1 + ic4]) : vec4(0.0);
+                accum_direct(p0, p1, wsrc, wi0 + ic4 * 8u, a0, a1, b0, b1);
+            }
+        }
+    }
+
+    float alpha = uintBitsToFloat(ALPHA_BITS);
+    store_pair(a0, b0, ox0, oy, oc4a, oc4b, out_c4, alpha, dst);
+    store_pair(a1, b1, ox0 + 1u, oy, oc4a, oc4b, out_c4, alpha, dst);
+}

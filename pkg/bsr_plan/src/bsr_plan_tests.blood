@@ -325,3 +325,10 @@ test "Per-tile dispatch grid uses actual tile dimensions" {
     let g2 = dispatch_grid(model, 0u64, 0u8, .InputPreprocess, 97u32, 62u32)
     assert g2.0 == 13u32 && g2.1 == 8u32 && g2.2 == 1u32
 }
+
+test "NeverCancel CancelCheck layer is pure and never cancels" {
+    provide { NeverCancel } {
+        assert !CancelCheck.is_cancelled(0u64)
+        assert !CancelCheck.is_cancelled(12345u64)
+    }
+}

@@ -1,0 +1,827 @@
+namespace bsr_vk
+
+// Device memory, host-visible mappings, zero-copy imports, mmap-backed weight files,
+// and aligned arena sub-views.
+
+@derive(Copy)
+pub struct BufferState {
+    pub byte_size: u64 = 0u64
+    pub bda: u64 = 0u64
+    pub mapped_ptr: u64 = 0u64
+    pub buffer: u64 = 0u64
+    pub memory: u64 = 0u64
+    pub is_coherent: bool = false
+    pub host_visible: bool = false
+    pub mapped: bool = false
+    pub imported: bool = false
+    pub host_owned: u64 = 0u64
+    pub mmap_base: u64 = 0u64
+    pub mmap_len: u64 = 0u64
+}
+
+pub fn buffer_get_state(buf: Buffer) -> Option<BufferState> {
+    std.hot.try_with_box<BufferState, BufferState>(buf.raw, |bs| bs)
+}
+
+pub fn buffer_bda_raw(buf: Buffer) -> u64 {
+    match buffer_get_state(buf) {
+        .Some(bs) => bs.bda,
+        .None => 0u64,
+    }
+}
+
+pub fn buffer_map_ptr_raw(buf: Buffer) -> u64 {
+    match buffer_get_state(buf) {
+        .Some(bs) => bs.mapped_ptr,
+        .None => 0u64,
+    }
+}
+
+pub fn buffer_is_mmap_raw(buf: Buffer) -> bool {
+    match buffer_get_state(buf) {
+        .Some(bs) => bs.mmap_base != 0u64 && bs.mmap_len != 0u64,
+        .None => false,
+    }
+}
+
+pub fn buffer_size_raw(buf: Buffer) -> u64 {
+    match buffer_get_state(buf) {
+        .Some(bs) => bs.byte_size,
+        .None => 0u64,
+    }
+}
+
+pub fn buffer_vk_handle_raw(buf: Buffer) -> u64 {
+    match buffer_get_state(buf) {
+        .Some(bs) => bs.buffer,
+        .None => 0u64,
+    }
+}
+
+priv fn buffer_usage(caps: DeviceCaps) -> u32 {
+    let u: u32 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    if caps.has_bda != 0u8 { u | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT } else { u }
+}
+
+priv fn destroy_partial_buffer(
+    st: ContextState,
+    vkbuf: u64,
+    memory: u64,
+    mapped: bool,
+) needs { Platform } {
+    let device = st.device
+    let d = st.ddisp
+    if device != 0u64 {
+        if mapped && memory != 0u64 && d.unmap_memory != 0u64 {
+            Platform.unmap_memory(d.unmap_memory, device, memory)
+        }
+        if vkbuf != 0u64 && d.destroy_buffer != 0u64 {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+        }
+        if memory != 0u64 && d.free_memory != 0u64 {
+            Platform.free_memory(d.free_memory, device, memory, 0u64)
+        }
+    }
+}
+
+pub fn buffer_create_raw(
+    ctx: Context,
+    byte_size: u64,
+    host_visible: bool,
+) -> Option<Buffer> needs { std.Unsafe, Platform } {
+    set_error(BSR_VK_OK)
+    if byte_size == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return Option.None
+    }
+    let boxed = std.hot.try_with_box_mut<ContextState, Option<Buffer>>(ctx.raw, |mut st| {
+        let s = Scratch.new()
+        defer s.free_all()
+        let device = st.device
+        let d = st.ddisp
+        if device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        let bci_ptr = s.put(VkBufferCreateInfo {
+            size: byte_size,
+            usage: buffer_usage(st.caps),
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+        })
+        let vk_out = s.alloc(8u64)
+        write_u64(vk_out, 0u64)
+        if Platform.create_buffer(d.create_buffer, device, bci_ptr, 0u64, vk_out) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let vkbuf = read_u64(vk_out)
+        let req_ptr = s.alloc(std.mem.size_of<VkMemoryRequirements>())
+        write_struct(req_ptr, VkMemoryRequirements {})
+        Platform.get_buffer_memory_requirements(d.get_buffer_memory_requirements, device, vkbuf, req_ptr)
+        let req = read_struct<VkMemoryRequirements>(req_ptr)
+        let sel = select_memory_type(st.mem_props, req.memoryTypeBits, host_visible)
+        if sel.0 < 0i32 {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let mafi_ptr: u64 = if st.caps.has_bda != 0u8 {
+            s.put(VkMemoryAllocateFlagsInfo {
+                flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                deviceMask: 1u32,
+            })
+        } else { 0u64 }
+        let mai_ptr = s.put(VkMemoryAllocateInfo {
+            pNext: mafi_ptr,
+            allocationSize: req.size,
+            memoryTypeIndex: sel.0.to_u32(),
+        })
+        let mem_out = s.alloc(8u64)
+        write_u64(mem_out, 0u64)
+        if Platform.allocate_memory(d.allocate_memory, device, mai_ptr, 0u64, mem_out) != VK_SUCCESS {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let memory = read_u64(mem_out)
+        if Platform.bind_buffer_memory(d.bind_buffer_memory, device, vkbuf, memory, 0u64) != VK_SUCCESS {
+            destroy_partial_buffer(st, vkbuf, memory, false)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let mapped_ptr: u64 = 0u64
+        if host_visible {
+            let map_out = s.alloc(8u64)
+            write_u64(map_out, 0u64)
+            if Platform.map_memory(d.map_memory, device, memory, 0u64, VK_WHOLE_SIZE, 0u32, map_out) != VK_SUCCESS {
+                destroy_partial_buffer(st, vkbuf, memory, false)
+                set_error(BSR_VK_ERR_OOM)
+                return Option.None
+            }
+            mapped_ptr = read_u64(map_out)
+        }
+        let bda: u64 = if st.caps.has_bda != 0u8 {
+            let fp = if d.get_buffer_device_address != 0u64 {
+                d.get_buffer_device_address
+            } else {
+                d.get_buffer_device_address_khr
+            }
+            if fp != 0u64 {
+                let info_ptr = s.put(VkBufferDeviceAddressInfo { buffer: vkbuf })
+                Platform.get_buffer_device_address(fp, device, info_ptr)
+            } else { 0u64 }
+        } else { 0u64 }
+        let bs = BufferState {
+            byte_size: byte_size,
+            bda: bda,
+            mapped_ptr: mapped_ptr,
+            buffer: vkbuf,
+            memory: memory,
+            is_coherent: sel.1,
+            host_visible: host_visible,
+            mapped: host_visible,
+            imported: false,
+        }
+        match std.hot.try_box_new_shared<BufferState>(move bs) {
+            .Ok(raw) => Option.Some(Buffer { raw: raw }),
+            .Err(moved) => {
+                let _ = moved
+                destroy_partial_buffer(st, vkbuf, memory, host_visible)
+                set_error(BSR_VK_ERR_OOM)
+                Option.None
+            }
+        }
+    })
+    match boxed {
+        .Some(v) => v,
+        .None => Option.None,
+    }
+}
+
+priv fn host_ptr_import(
+    ctx: Context,
+    data: [u8],
+) -> Option<Buffer> needs { std.Unsafe, Platform } {
+    if data.len() == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return Option.None
+    }
+    let boxed = std.hot.try_with_box_mut<ContextState, Option<Buffer>>(ctx.raw, |mut st| {
+        let s = Scratch.new()
+        defer s.free_all()
+        let device = st.device
+        let d = st.ddisp
+        if device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        if st.caps.has_external_mem_host == 0u8 || d.get_memory_host_pointer_properties_ext == 0u64 {
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let mut_align_l: u64 = st.min_imported_host_align.to_u64()
+        if mut_align_l < 8u64 { mut_align_l = 8u64 }
+        let len = data.len()
+        let alloc_size = ((len + mut_align_l - 1u64) / mut_align_l) * mut_align_l
+        if alloc_size < len {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        let host_slot = s.alloc(8u64)
+        write_u64(host_slot, 0u64)
+        if Platform.posix_memalign(host_slot, mut_align_l, alloc_size) != 0i32 {
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let host = read_u64(host_slot)
+        if host == 0u64 {
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let _ = Platform.memset_raw(host, 0, alloc_size)
+        let _ = Platform.memcpy_from(host, data, len)
+
+        let bci_ptr = s.put(VkBufferCreateInfo {
+            size: len,
+            usage: buffer_usage(st.caps),
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+        })
+        let vk_out = s.alloc(8u64)
+        write_u64(vk_out, 0u64)
+        if Platform.create_buffer(d.create_buffer, device, bci_ptr, 0u64, vk_out) != VK_SUCCESS {
+            Platform.free(host)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let vkbuf = read_u64(vk_out)
+        let req_ptr = s.alloc(std.mem.size_of<VkMemoryRequirements>())
+        write_struct(req_ptr, VkMemoryRequirements {})
+        Platform.get_buffer_memory_requirements(d.get_buffer_memory_requirements, device, vkbuf, req_ptr)
+        let req = read_struct<VkMemoryRequirements>(req_ptr)
+        let hprops_ptr = s.put(VkMemoryHostPointerPropertiesEXT { pNext: 0u64 })
+        if Platform.get_memory_host_pointer_properties_ext(
+            d.get_memory_host_pointer_properties_ext, device,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, hprops_ptr) != VK_SUCCESS {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            Platform.free(host)
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let hp = read_struct<VkMemoryHostPointerPropertiesEXT>(hprops_ptr)
+        let bits = req.memoryTypeBits & hp.memoryTypeBits
+        let sel1 = select_memory_type(st.mem_props, bits, true)
+        let sel = if sel1.0 >= 0i32 { sel1 } else { select_memory_type(st.mem_props, bits, false) }
+        if sel.0 < 0i32 {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            Platform.free(host)
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let import_ptr = s.put(VkImportMemoryHostPointerInfoEXT {
+            handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            pHostPointer: host,
+        })
+        let mafi_ptr: u64 = if st.caps.has_bda != 0u8 {
+            s.put(VkMemoryAllocateFlagsInfo {
+                pNext: import_ptr,
+                flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                deviceMask: 1u32,
+            })
+        } else { 0u64 }
+        let mai_next: u64 = if st.caps.has_bda != 0u8 { mafi_ptr } else { import_ptr }
+        let mai_ptr = s.put(VkMemoryAllocateInfo {
+            pNext: mai_next,
+            allocationSize: req.size,
+            memoryTypeIndex: sel.0.to_u32(),
+        })
+        let mem_out = s.alloc(8u64)
+        write_u64(mem_out, 0u64)
+        if Platform.allocate_memory(d.allocate_memory, device, mai_ptr, 0u64, mem_out) != VK_SUCCESS {
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            Platform.free(host)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let memory = read_u64(mem_out)
+        if Platform.bind_buffer_memory(d.bind_buffer_memory, device, vkbuf, memory, 0u64) != VK_SUCCESS {
+            destroy_partial_buffer(st, vkbuf, memory, false)
+            Platform.free(host)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let bda: u64 = if st.caps.has_bda != 0u8 {
+            let fp = if d.get_buffer_device_address != 0u64 {
+                d.get_buffer_device_address
+            } else { d.get_buffer_device_address_khr }
+            if fp != 0u64 {
+                let info_ptr = s.put(VkBufferDeviceAddressInfo { buffer: vkbuf })
+                Platform.get_buffer_device_address(fp, device, info_ptr)
+            } else { 0u64 }
+        } else { 0u64 }
+        let bs = BufferState {
+            byte_size: len,
+            bda: bda,
+            mapped_ptr: 0u64,
+            buffer: vkbuf,
+            memory: memory,
+            is_coherent: sel.1,
+            host_visible: true,
+            mapped: false,
+            imported: true,
+            host_owned: host,
+        }
+        match std.hot.try_box_new_shared<BufferState>(move bs) {
+            .Ok(raw) => Option.Some(Buffer { raw: raw }),
+            .Err(moved) => {
+                let _ = moved
+                destroy_partial_buffer(st, vkbuf, memory, false)
+                Platform.free(host)
+                set_error(BSR_VK_ERR_OOM)
+                Option.None
+            }
+        }
+    })
+    match boxed {
+        .Some(v) => v,
+        .None => Option.None,
+    }
+}
+
+pub fn buffer_create_import_raw(ctx: Context, data: [u8]) -> Option<Buffer> needs { std.Unsafe, Platform } {
+    set_error(BSR_VK_OK)
+    if data.len() == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return Option.None
+    }
+    host_ptr_import(ctx, data)
+}
+
+pub fn buffer_import_file_raw(
+    ctx: Context,
+    path: [u8],
+    offset: u64,
+    len: u64,
+) -> Option<Buffer> needs { std.Unsafe, Platform } {
+    set_error(BSR_VK_OK)
+    if path.len() == 0u64 || path.len() > 4095u64 || len == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return Option.None
+    }
+    let boxed = std.hot.try_with_box_mut<ContextState, Option<Buffer>>(ctx.raw, |mut st| {
+        let s = Scratch.new()
+        defer s.free_all()
+        let device = st.device
+        let d = st.ddisp
+        if device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        if st.caps.has_external_mem_host == 0u8 || d.get_memory_host_pointer_properties_ext == 0u64 {
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let pb: Vec<u8> = Vec.with_capacity<u8>(path.len() + 1u64)
+        let pi: u64 = 0u64
+        while pi < path.len() {
+            pb.push(path[pi])
+            pi += 1u64
+        }
+        pb.push(0u8)
+        let fd = Platform.open(pb.view_of(), 0i32)
+        if fd < 0i32 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        defer Platform.close(fd)
+        let fsize_l = Platform.lseek(fd, 0i64, 2i32)
+        if fsize_l <= 0i64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+        let fsize = fsize_l.to_u64()
+        if offset > fsize || len > fsize - offset {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return Option.None
+        }
+
+        let bci_ptr = s.put(VkBufferCreateInfo {
+            size: len,
+            usage: buffer_usage(st.caps),
+            sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+        })
+        let vk_out = s.alloc(8u64)
+        write_u64(vk_out, 0u64)
+        if Platform.create_buffer(d.create_buffer, device, bci_ptr, 0u64, vk_out) != VK_SUCCESS {
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let vkbuf = read_u64(vk_out)
+        let req_ptr = s.alloc(std.mem.size_of<VkMemoryRequirements>())
+        write_struct(req_ptr, VkMemoryRequirements {})
+        Platform.get_buffer_memory_requirements(d.get_buffer_memory_requirements, device, vkbuf, req_ptr)
+        let req = read_struct<VkMemoryRequirements>(req_ptr)
+
+        let mut_align_l: u64 = if st.min_imported_host_align == 0u32 { 64u64 } else { st.min_imported_host_align.to_u64() }
+        if mut_align_l < 8u64 { mut_align_l = 8u64 }
+        let page_l = Platform.getpagesize()
+        let page: u64 = if page_l > 0i32 { page_l.to_u64() } else { 0u64 }
+        let page_valid = page >= 4096u64 && (page & (page - 1u64)) == 0u64
+        let need = if req.size > len { req.size } else { len }
+
+        let host: u64 = 0u64
+        let mmap_base: u64 = 0u64
+        let mmap_len: u64 = 0u64
+        let used_mmap = false
+        let map_ok = page_valid && (offset % page) == 0u64 && (len % page) == 0u64 &&
+            mut_align_l <= page && (page % mut_align_l) == 0u64
+        if map_ok {
+            let map_bytes = ((need + page - 1u64) / page) * page
+            if map_bytes >= need && offset <= fsize && map_bytes <= fsize - offset {
+                let m = Platform.mmap(0u64, map_bytes, 3i32, 2i32, fd, offset.to_i64())
+                if m != 0u64 && m != 0xFFFF_FFFF_FFFF_FFFFu64 {
+                    host = m
+                    mmap_base = m
+                    mmap_len = map_bytes
+                    used_mmap = true
+                }
+            }
+        }
+        if !used_mmap {
+            let alloc_size = ((need + mut_align_l - 1u64) / mut_align_l) * mut_align_l
+            if alloc_size < need {
+                Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+                set_error(BSR_VK_ERR_INVALID_ARG)
+                return Option.None
+            }
+            let host_slot = s.alloc(8u64)
+            write_u64(host_slot, 0u64)
+            if Platform.posix_memalign(host_slot, mut_align_l, alloc_size) != 0i32 {
+                Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+                set_error(BSR_VK_ERR_OOM)
+                return Option.None
+            }
+            host = read_u64(host_slot)
+            if host == 0u64 {
+                Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+                set_error(BSR_VK_ERR_OOM)
+                return Option.None
+            }
+            let _ = Platform.memset_raw(host, 0, alloc_size)
+            let done: u64 = 0u64
+            while done < len {
+                let remain = len - done
+                let chunk = if remain > 1073741824u64 { 1073741824u64 } else { remain }
+                let got = Platform.pread_raw(fd, host + done, chunk, (offset + done).to_i64())
+                if got <= 0i64 {
+                    Platform.free(host)
+                    Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+                    set_error(BSR_VK_ERR_INVALID_ARG)
+                    return Option.None
+                }
+                done += got.to_u64()
+            }
+        }
+
+        let hprops_ptr = s.put(VkMemoryHostPointerPropertiesEXT { pNext: 0u64 })
+        if Platform.get_memory_host_pointer_properties_ext(
+            d.get_memory_host_pointer_properties_ext, device,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, hprops_ptr) != VK_SUCCESS {
+            if used_mmap {
+                let _ = Platform.munmap(mmap_base, mmap_len)
+            } else {
+                Platform.free(host)
+            }
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let hp = read_struct<VkMemoryHostPointerPropertiesEXT>(hprops_ptr)
+        let bits = req.memoryTypeBits & hp.memoryTypeBits
+        let sel1 = select_memory_type(st.mem_props, bits, true)
+        let sel = if sel1.0 >= 0i32 { sel1 } else { select_memory_type(st.mem_props, bits, false) }
+        if sel.0 < 0i32 {
+            if used_mmap {
+                let _ = Platform.munmap(mmap_base, mmap_len)
+            } else {
+                Platform.free(host)
+            }
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            set_error(BSR_VK_ERR_MISSING_FEATURE)
+            return Option.None
+        }
+        let import_ptr = s.put(VkImportMemoryHostPointerInfoEXT {
+            handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            pHostPointer: host,
+        })
+        let mafi_ptr: u64 = if st.caps.has_bda != 0u8 {
+            s.put(VkMemoryAllocateFlagsInfo {
+                pNext: import_ptr,
+                flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+                deviceMask: 1u32,
+            })
+        } else { 0u64 }
+        let mai_next: u64 = if st.caps.has_bda != 0u8 { mafi_ptr } else { import_ptr }
+        let mai_ptr = s.put(VkMemoryAllocateInfo {
+            pNext: mai_next,
+            allocationSize: req.size,
+            memoryTypeIndex: sel.0.to_u32(),
+        })
+        let mem_out = s.alloc(8u64)
+        write_u64(mem_out, 0u64)
+        if Platform.allocate_memory(d.allocate_memory, device, mai_ptr, 0u64, mem_out) != VK_SUCCESS {
+            if used_mmap {
+                let _ = Platform.munmap(mmap_base, mmap_len)
+            } else {
+                Platform.free(host)
+            }
+            Platform.destroy_buffer(d.destroy_buffer, device, vkbuf, 0u64)
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let memory = read_u64(mem_out)
+        if Platform.bind_buffer_memory(d.bind_buffer_memory, device, vkbuf, memory, 0u64) != VK_SUCCESS {
+            destroy_partial_buffer(st, vkbuf, memory, false)
+            if used_mmap {
+                let _ = Platform.munmap(mmap_base, mmap_len)
+            } else {
+                Platform.free(host)
+            }
+            set_error(BSR_VK_ERR_OOM)
+            return Option.None
+        }
+        let bda: u64 = if st.caps.has_bda != 0u8 {
+            let fp = if d.get_buffer_device_address != 0u64 {
+                d.get_buffer_device_address
+            } else { d.get_buffer_device_address_khr }
+            if fp != 0u64 {
+                let info_ptr = s.put(VkBufferDeviceAddressInfo { buffer: vkbuf })
+                Platform.get_buffer_device_address(fp, device, info_ptr)
+            } else { 0u64 }
+        } else { 0u64 }
+        let owned_host: u64 = if used_mmap { 0u64 } else { host }
+        let bs = BufferState {
+            byte_size: len,
+            bda: bda,
+            mapped_ptr: 0u64,
+            buffer: vkbuf,
+            memory: memory,
+            is_coherent: sel.1,
+            host_visible: true,
+            mapped: false,
+            imported: true,
+            host_owned: owned_host,
+            mmap_base: mmap_base,
+            mmap_len: mmap_len,
+        }
+        match std.hot.try_box_new_shared<BufferState>(move bs) {
+            .Ok(raw) => Option.Some(Buffer { raw: raw }),
+            .Err(moved) => {
+                let _ = moved
+                destroy_partial_buffer(st, vkbuf, memory, false)
+                if used_mmap {
+                    let _ = Platform.munmap(mmap_base, mmap_len)
+                } else {
+                    Platform.free(host)
+                }
+                set_error(BSR_VK_ERR_OOM)
+                Option.None
+            }
+        }
+    })
+    match boxed {
+        .Some(v) => v,
+        .None => Option.None,
+    }
+}
+
+pub fn buffer_destroy_raw(ctx: Context, buf: Buffer) needs { std.Unsafe, Platform } {
+    match std.hot.try_box_into_inner<BufferState>(buf.raw) {
+        .Some(bs) => {
+            let r = std.hot.try_with_box_mut<ContextState, bool>(ctx.raw, |mut st| {
+                if st.device != 0u64 {
+                    let device = st.device
+                    let d = st.ddisp
+                    if bs.mapped && bs.mapped_ptr != 0u64 && bs.memory != 0u64 && d.unmap_memory != 0u64 {
+                        Platform.unmap_memory(d.unmap_memory, device, bs.memory)
+                    }
+                    if bs.buffer != 0u64 && d.destroy_buffer != 0u64 {
+                        Platform.destroy_buffer(d.destroy_buffer, device, bs.buffer, 0u64)
+                    }
+                    if bs.memory != 0u64 && d.free_memory != 0u64 {
+                        Platform.free_memory(d.free_memory, device, bs.memory, 0u64)
+                    }
+                }
+                true
+            })
+            let _ = r
+            if bs.mmap_base != 0u64 && bs.mmap_len != 0u64 {
+                let _ = Platform.munmap(bs.mmap_base, bs.mmap_len)
+            }
+            if bs.host_owned != 0u64 {
+                Platform.free(bs.host_owned)
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn flush_state_raw(
+    ctx: Context,
+    bs: BufferState,
+    offset: u64,
+    size: u64,
+    do_flush: bool,
+) -> i32 needs { std.Unsafe, Platform } {
+    if bs.mapped_ptr == 0u64 || bs.is_coherent {
+        return BSR_VK_OK
+    }
+    if offset > bs.byte_size || size > bs.byte_size - offset {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if size == 0u64 {
+        return BSR_VK_OK
+    }
+    let r = std.hot.try_with_box_mut<ContextState, i32>(ctx.raw, |mut st| {
+        if st.device == 0u64 {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            return BSR_VK_ERR_INVALID_ARG
+        }
+        let atom: u64 = if st.non_coherent_atom_size > 0u64 { st.non_coherent_atom_size } else { 1u64 }
+        let start = offset - (offset % atom)
+        let end_raw = offset + size
+        let rem = end_raw % atom
+        let end_aligned = if rem == 0u64 {
+            end_raw
+        } else if atom - rem > std.u64.MAX - end_raw {
+            bs.byte_size
+        } else {
+            end_raw + (atom - rem)
+        }
+        let end = if end_aligned > bs.byte_size { bs.byte_size } else { end_aligned }
+        if end <= start {
+            return BSR_VK_OK
+        }
+        let s = Scratch.new()
+        defer s.free_all()
+        let r_ptr = s.put(VkMappedMemoryRange {
+            memory: bs.memory,
+            offset: start,
+            size: end - start,
+        })
+        let fp = if do_flush {
+            st.ddisp.flush_mapped_memory_ranges
+        } else {
+            st.ddisp.invalidate_mapped_memory_ranges
+        }
+        let vr = if do_flush {
+            Platform.flush_mapped_memory_ranges(fp, st.device, 1u32, r_ptr)
+        } else {
+            Platform.invalidate_mapped_memory_ranges(fp, st.device, 1u32, r_ptr)
+        }
+        if vr != VK_SUCCESS {
+            set_error(BSR_VK_ERR_SUBMIT)
+            return BSR_VK_ERR_SUBMIT
+        }
+        BSR_VK_OK
+    })
+    match r {
+        .Some(v) => v,
+        .None => {
+            set_error(BSR_VK_ERR_INVALID_ARG)
+            BSR_VK_ERR_INVALID_ARG
+        }
+    }
+}
+
+pub fn buffer_write_raw(
+    ctx: Context,
+    buf: Buffer,
+    offset: u64,
+    data: [u8],
+) -> i32 needs { std.Unsafe, Platform } {
+    let st = buffer_get_state(buf)
+    let .Some(bs) = st else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if bs.mapped_ptr == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if offset > bs.byte_size || data.len() > bs.byte_size - offset {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if data.len() > 0u64 {
+        let _ = Platform.memcpy_from(bs.mapped_ptr + offset, data, data.len())
+    }
+    if bs.is_coherent {
+        return BSR_VK_OK
+    }
+    flush_state_raw(ctx, bs, offset, data.len(), true)
+}
+
+pub fn buffer_read_raw(
+    ctx: Context,
+    buf: Buffer,
+    offset: u64,
+    mut data: [u8],
+) -> i32 needs { std.Unsafe, Platform } {
+    let st = buffer_get_state(buf)
+    let .Some(bs) = st else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if bs.mapped_ptr == 0u64 {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if offset > bs.byte_size || data.len() > bs.byte_size - offset {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    if !bs.is_coherent && data.len() > 0u64 {
+        let r = flush_state_raw(ctx, bs, offset, data.len(), false)
+        if r != BSR_VK_OK { return r }
+    }
+    if data.len() > 0u64 {
+        let _ = Platform.memcpy_to(mut data, bs.mapped_ptr + offset, data.len())
+    }
+    BSR_VK_OK
+}
+
+pub fn buffer_flush_raw(
+    ctx: Context,
+    buf: Buffer,
+    offset: u64,
+    size: u64,
+) -> i32 needs { std.Unsafe, Platform } {
+    let st = buffer_get_state(buf)
+    let .Some(bs) = st else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    flush_state_raw(ctx, bs, offset, size, true)
+}
+
+pub fn buffer_invalidate_raw(
+    ctx: Context,
+    buf: Buffer,
+    offset: u64,
+    size: u64,
+) -> i32 needs { std.Unsafe, Platform } {
+    let st = buffer_get_state(buf)
+    let .Some(bs) = st else {
+        set_error(BSR_VK_ERR_INVALID_ARG)
+        return BSR_VK_ERR_INVALID_ARG
+    }
+    flush_state_raw(ctx, bs, offset, size, false)
+}
+
+
+/// Reads an entire regular file into an owned byte vector (no Vulkan context needed).
+pub fn file_read_all_raw(path: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Platform } {
+    if path.len() == 0u64 || path.len() > 4095u64 {
+        return Option.None
+    }
+    let pb: Vec<u8> = Vec.with_capacity<u8>(path.len() + 1u64)
+    let pi: u64 = 0u64
+    while pi < path.len() {
+        pb.push(path[pi])
+        pi += 1u64
+    }
+    pb.push(0u8)
+    let fd = Platform.open(pb.view_of(), 0i32)
+    if fd < 0i32 {
+        return Option.None
+    }
+    defer Platform.close(fd)
+    let sz = Platform.lseek(fd, 0i64, 2i32)
+    if sz <= 0i64 {
+        return Option.None
+    }
+    if Platform.lseek(fd, 0i64, 0i32) != 0i64 {
+        return Option.None
+    }
+    let len = sz.to_u64()
+    let raw = Platform.calloc(1u64, len)
+    if raw == 0u64 {
+        return Option.None
+    }
+    defer Platform.free(raw)
+    let done: u64 = 0u64
+    while done < len {
+        let remain = len - done
+        let chunk = if remain > 1073741824u64 { 1073741824u64 } else { remain }
+        let got = Platform.pread_raw(fd, raw + done, chunk, done.to_i64())
+        if got <= 0i64 {
+            return Option.None
+        }
+        done += got.to_u64()
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(len)
+    copy_from_ptr(raw, mut out.view_of_mut())
+    Option.Some(out)
+}

@@ -1,0 +1,161 @@
+namespace bsr_vk
+
+// Probe report formatting + Android/APK JNI exports.
+
+priv fn append_u64_dec(mut s: str, n: u64) {
+    std.text.push_u64(mut s, n)
+}
+
+priv fn append_u64_hex(mut s: str, n: u64) {
+    if n == 0u64 {
+        s.push("0x0")
+        return
+    }
+    let digits = "0123456789abcdef"
+    let buf: [u8; 16] = [0u8; 16]
+    let len: u64 = 0u64
+    let x = n
+    while x > 0u64 {
+        buf[15 - len] = digits.byte(x & 0xfu64)
+        len += 1u64
+        x = x >> 4u64
+    }
+    s.push("0x")
+    let out = std.text.from_utf8_slice(buf[16 - len .. 16]) ?? ""
+    s.push(out)
+}
+
+priv fn flag_word(v: u8) -> str {
+    if v != 0u8 { "yes" } else { "no" }
+}
+
+priv fn version_str(api: u32) -> str {
+    let major = api >> 22u32
+    let minor = (api >> 12u32) & 1023u32
+    let patch = api & 4095u32
+    let s = ""
+    append_u64_dec(mut s, major.to_u64())
+    s.push(".")
+    append_u64_dec(mut s, minor.to_u64())
+    if patch != 0u32 {
+        s.push(".")
+        append_u64_dec(mut s, patch.to_u64())
+    }
+    s
+}
+
+/// Runs the Vulkan probe and formats its report into a string (no host I/O).
+pub fn probe_report() -> (u8, str) needs { VkSys } {
+    let line = ""
+    line.push("BloodSR Lab --vk-probe\n")
+    let created = create(false)
+    let .Some(pair) = created else {
+        let err = last_error()
+        line.push("vk context creation failed: rc=")
+        std.text.push_i64(mut line, err.to_i64())
+        line.push("\n")
+        return (1u8, line)
+    }
+    let (ctx, caps) = pair
+    let name_buf: [u8; 256] = [0u8; 256]
+    let nlen = device_name(ctx, mut name_buf)
+    let name = std.text.from_utf8_slice(name_buf[0u64 .. nlen.to_u64()]) ?? "<unknown>"
+
+    line.push("GPU: ")
+    line.push(name)
+    line.push("\nVulkan API: ")
+    line.push(version_str(caps.api_version))
+    line.push(" (")
+    append_u64_hex(mut line, caps.api_version.to_u64())
+    line.push(")\nVendor/Device: ")
+    append_u64_hex(mut line, caps.vendor_id.to_u64())
+    line.push(" / ")
+    append_u64_hex(mut line, caps.device_id.to_u64())
+    line.push("\nCompute queue family: ")
+    append_u64_dec(mut line, caps.compute_queue_family.to_u64())
+    line.push("\nSubgroup size: ")
+    append_u64_dec(mut line, caps.subgroup_size.to_u64())
+    line.push(" | max workgroup invocations: ")
+    append_u64_dec(mut line, caps.max_compute_workgroup_invocations.to_u64())
+    line.push("\nMax push constants: ")
+    append_u64_dec(mut line, caps.max_push_constants_size.to_u64())
+    line.push(" B | max compute shared memory: ")
+    append_u64_dec(mut line, caps.max_compute_shared_memory_size.to_u64())
+    line.push(" B\nMin storage buffer offset align: ")
+    append_u64_dec(mut line, caps.min_storage_buffer_offset_align.to_u64())
+    line.push(" B\n")
+    line.push("UMA heap index: ")
+    append_u64_dec(mut line, caps.uma_heap_index.to_u64())
+    line.push(" | DEVICE_LOCAL|HOST_VISIBLE heap: ")
+    line.push(flag_word(caps.has_uma_device_local))
+    line.push("\nFeature flags:\n")
+    line.push("  shaderFloat16 (fp16 arith): ")
+    line.push(flag_word(caps.has_fp16_arith))
+    line.push("\n  storageBuffer16BitAccess: ")
+    line.push(flag_word(caps.has_fp16_storage))
+    line.push("\n  bufferDeviceAddress: ")
+    line.push(flag_word(caps.has_bda))
+    line.push("\n  synchronization2: ")
+    line.push(flag_word(caps.has_sync2))
+    line.push("\n  shaderInt64: ")
+    line.push(flag_word(caps.has_int64))
+    line.push("\n  VK_EXT_external_memory_host: ")
+    line.push(flag_word(caps.has_external_mem_host))
+    line.push("\n  VK_KHR_cooperative_matrix: ")
+    line.push(flag_word(caps.has_coop_matrix))
+    line.push(" (tiles=")
+    append_u64_dec(mut line, caps.coop_tile_count.to_u64())
+    line.push(")\n  VK_EXT_shader_atomic_float: ")
+    line.push(flag_word(caps.has_atomic_float))
+    line.push("\n")
+
+    let (src, sum) = smoke_test(ctx)
+    line.push("Smoke compute dispatch: ")
+    if src == BSR_VK_OK {
+        line.push("PASS (256 u32 written+verified via BDA, sum=")
+        append_u64_dec(mut line, sum.to_u64())
+        line.push(", expected 98176)\n")
+    } else {
+        line.push("FAIL rc=")
+        std.text.push_i64(mut line, src.to_i64())
+        line.push("\n")
+    }
+    destroy(ctx)
+
+    let ok = caps.has_fp16_arith != 0u8 && caps.has_fp16_storage != 0u8 &&
+             caps.has_bda != 0u8 && caps.has_sync2 != 0u8 && src == BSR_VK_OK
+    if ok {
+        line.push("SPIKE 1 PROBE: ALL REQUIRED FEATURES PRESENT + SMOKE OK\n")
+    } else {
+        line.push("SPIKE 1 PROBE: MISSING REQUIRED FEATURE OR SMOKE FAILED\n")
+    }
+    if ok { (0u8, line) } else { (1u8, line) }
+}
+
+/// Exports the probe report into a byte buffer.
+@export("bsr_probe_report")
+pub fn bsr_probe_report(mut out: [u8]) -> u32 {
+    let (_rc, text) = provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        probe_report()
+    }
+    let n = text.len()
+    let cap = out.len()
+    let limit = if n < cap { n } else { cap }
+    let i: u64 = 0u64
+    while i < limit {
+        out[i] = text.byte(i)
+        i += 1u64
+    }
+    limit.to_u32()
+}
+
+/// JNI entrypoint for the optional Android APK probe harness: writes the report to app storage.
+@export("Java_com_bloodsr_probe_ProbeActivity_nativeRun")
+pub fn android_native_run(env: u64, thiz: u64) {
+    let _ = env
+    let _ = thiz
+    provide { bsr_vk.NativeVk, bsr_vk.Platform, std.Unsafe } {
+        let (_rc, text) = probe_report()
+        android_write_report(std.bytes.of_str(text).view_of())
+    }
+}

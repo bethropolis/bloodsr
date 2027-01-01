@@ -9,8 +9,10 @@ from pathlib import Path
 import numpy as np
 
 from bsr_spec import (
+    ACT_NONE,
     ACT_PRELU,
     ARCH_COMPACT_V1,
+    ARCH_GENERIC_PLAN,
     BsrBuilder,
     DTYPE_F16,
     DTYPE_F32,
@@ -19,10 +21,14 @@ from bsr_spec import (
     HEADER_OFFSETS,
     HEADER_SIZE,
     LAYOUT_CONV3X3_O4_HW_I4_4I4O,
+    LAYOUT_DWCONV_PARTIAL_F16,
+    LAYOUT_VEC_F16,
     LAYOUT_VEC4_FP32,
     NONE_ID,
     OP_CONV3X3_DIRECT,
+    OP_DWCONV_PARTIAL,
     OP_INPUT_PREPROCESS,
+    OP_SIMPLE_GATE,
     OpDesc,
     PAGE_ALIGN,
     REQUIRED_FEATURES_V1,
@@ -32,6 +38,7 @@ from bsr_spec import (
     TENSOR_ALIGN,
     SlotDesc,
     build_driver_canary_metadata,
+    crc32c,
     make_driver_canary_input_rgba8,
     parse_and_verify_bsr,
 )
@@ -40,8 +47,10 @@ from scheduler import assign_aliases_and_barriers
 from swizzle import (
     pack_conv1x1_o4_i4,
     pack_conv3x3_o4_hw_i4,
+    pack_dwconv_partial_f16,
     pack_tail_pixshuffle2x_rgba,
     pack_vec4_fp32,
+    pack_vec_f16,
     pack_winograd_f2x2_o4_i4,
 )
 
@@ -243,6 +252,115 @@ class TestBsrToolchain(unittest.TestCase):
         bad[HEADER_OFFSETS["f16_weights_size"] : HEADER_OFFSETS["f16_weights_size"] + 4] = (1).to_bytes(4, "little")
         with self.assertRaises(ValueError):
             parse_and_verify_bsr(bytes(bad))
+
+
+    def test_v2_synthetic_roundtrip_all_kernels(self):
+        from make_synthetic_v2 import build_synthetic_v2_blob
+        from reference_runner import run_bsr_fp32
+
+        for k in (5, 7, 9):
+            blob = build_synthetic_v2_blob(k)
+            parsed = parse_and_verify_bsr(blob)
+            self.assertEqual(parsed["version"], 2)
+            self.assertEqual(len(parsed["ops"]), 5)
+            op_dw = parsed["ops"][2]
+            self.assertEqual(op_dw.opcode, OP_DWCONV_PARTIAL)
+            self.assertEqual(op_dw.kernel_size, k)
+            self.assertEqual(op_dw.active_c, 16)
+            self.assertEqual(op_dw.total_c, 32)
+            self.assertEqual(parsed["tensors"][op_dw.weight_tid].layout, LAYOUT_DWCONV_PARTIAL_F16)
+            self.assertEqual(parsed["tensors"][op_dw.bias_tid].layout, LAYOUT_VEC_F16)
+            op_gate = parsed["ops"][3]
+            self.assertEqual(op_gate.opcode, OP_SIMPLE_GATE)
+            self.assertEqual(op_gate.in_c_pad, 32)
+            self.assertEqual(op_gate.out_c_pad, 16)
+            # Reference interpreter canary matches embedded expected output byte-for-byte.
+            canary = parsed["metadata"]["driver_canary"]
+            rgba = np.frombuffer(bytes.fromhex(canary["input_rgba8_hex"]), dtype=np.uint8).reshape(8, 8, 4)
+            out_rgba, pre32 = run_bsr_fp32(blob, rgba[..., :3])
+            self.assertEqual(out_rgba.tobytes(), bytes.fromhex(canary["expected_rgba8_hex"]))
+            # FP16 storage simulation vs FP32 reference: activation preclamp max_abs_diff < 2e-3.
+            _, pre16 = run_bsr_fp32(blob, rgba[..., :3], f16_storage=True)
+            self.assertLess(float(np.max(np.abs(pre16 - pre32))), 2e-3)
+            # Committed fixture matches the deterministic generator.
+            if k == 7:
+                fixture = Path(__file__).resolve().parent / "fixtures" / "bsr_v2_synthetic.bsr"
+                self.assertEqual(fixture.read_bytes(), blob)
+
+    def test_v2_rejects_invalid_op_fields_and_v1_placement(self):
+        from make_synthetic_v2 import build_synthetic_v2_blob
+
+        blob = bytearray(build_synthetic_v2_blob(7))
+        parsed = parse_and_verify_bsr(bytes(blob))
+        op_off = parsed["op_table_offset"] + 2 * 64
+
+        def reseal():
+            ctrl_off = HEADER_OFFSETS["control_crc32c"]
+            blob[ctrl_off : ctrl_off + 4] = b"\x00\x00\x00\x00"
+            crc = crc32c(bytes(blob[: parsed["weight_slab_offset"]]))
+            blob[ctrl_off : ctrl_off + 4] = crc.to_bytes(4, "little")
+            return bytes(blob)
+
+        # kernel_size must be 5/7/9.
+        bad_k = bytearray(blob)
+        bad_k[op_off + 60 : op_off + 62] = (6).to_bytes(2, "little")
+        blob[:] = bad_k
+        with self.assertRaises(ValueError):
+            parse_and_verify_bsr(reseal())
+
+        # v2 opcodes require header version 2.
+        bad_v = bytearray(build_synthetic_v2_blob(7))
+        bad_v[HEADER_OFFSETS["version"] : HEADER_OFFSETS["version"] + 2] = (1).to_bytes(2, "little")
+        blob[:] = bad_v
+        with self.assertRaises(ValueError):
+            parse_and_verify_bsr(reseal())
+
+    def test_python_converter_ingests_plain_folded_span_32ch_4b_4tap(self):
+        from convert_pth_to_bsr import convert_span
+
+        rng = np.random.default_rng(321)
+        nf = 32
+        sd = {
+            "conv_1.weight": (rng.standard_normal((nf, 3, 3, 3)) * 0.05).astype(np.float32),
+            "conv_1.bias": (rng.standard_normal(nf) * 0.02).astype(np.float32),
+            "conv_2.weight": (rng.standard_normal((nf, nf, 3, 3)) * 0.02).astype(np.float32),
+            "conv_2.bias": (rng.standard_normal(nf) * 0.02).astype(np.float32),
+            "conv_cat.weight": (rng.standard_normal((nf, nf * 4, 1, 1)) * 0.03).astype(np.float32),
+            "conv_cat.bias": (rng.standard_normal(nf) * 0.02).astype(np.float32),
+            "upsampler.0.weight": (rng.standard_normal((12, nf, 3, 3)) * 0.04).astype(np.float32),
+            "upsampler.0.bias": (rng.standard_normal(12) * 0.02).astype(np.float32),
+        }
+        for blk in range(1, 5):
+            for name in ("c1_r", "c2_r", "c3_r"):
+                sd[f"block_{blk}.{name}.weight"] = (
+                    rng.standard_normal((nf, nf, 3, 3)) * 0.02
+                ).astype(np.float32)
+                sd[f"block_{blk}.{name}.bias"] = (rng.standard_normal(nf) * 0.02).astype(np.float32)
+        metadata = {
+            "arch": "span",
+            "converter_version": "bsr_v1",
+            "creator_attribution": "BloodSR Lab (synthetic)",
+            "license": "MIT",
+            "mode": "o8",
+            "model_name": "CourSPAN synthetic 32ch 4b 4tap",
+            "source_pth_sha256": "00" * 32,
+            "source_url": "https://example.invalid/courspan",
+        }
+        blob = convert_span(sd, "o8", metadata)
+        from reference_runner import run_bsr_fp32
+
+        canary_in = np.frombuffer(make_driver_canary_input_rgba8(), dtype=np.uint8).reshape(8, 8, 4)
+        out_rgba, _ = run_bsr_fp32(blob, canary_in[..., :3])
+        metadata["driver_canary"] = build_driver_canary_metadata(
+            canary_in.tobytes(), out_rgba.tobytes(), 2.0, 16.0
+        )
+        blob = convert_span(sd, "o8", metadata)
+        parsed = parse_and_verify_bsr(blob)
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(len(parsed["ops"]), 20)
+        self.assertEqual(parsed["num_phys_buffers"], 6)
+        self.assertEqual(parsed["f16_weights_size"], 259328)
+        self.assertAlmostEqual(len(blob) / 1024.0, 291.2, delta=0.3)
 
 
 if __name__ == "__main__":

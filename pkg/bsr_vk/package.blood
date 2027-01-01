@@ -1,0 +1,26 @@
+// Pure-Blood Vulkan compute HAL for BloodSR Lab and downstream trainers.
+// Raw FFI/loader isolation lives in src/abi.blood + src/loader.blood; higher modules
+// are platform-free safe wrappers. Native C is limited to csrc/glue.c (TLS error
+// sink, progress callout, JNI/process telemetry).
+Package {
+    name: "bsr_vk"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "dlopen", "dlsym", "dlclose",
+            "calloc", "free", "memcpy", "memset", "posix_memalign",
+            "open", "close", "lseek", "pread", "mmap", "munmap", "getpagesize",
+            "bsr_glue_*",
+            "bsr_probe_report",
+            "Java_com_bloodsr_probe_ProbeActivity_nativeRun",
+            "@indirect",
+        ]
+        common: Link {
+            c_sources: ["csrc/glue.c"]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
+    }
+}

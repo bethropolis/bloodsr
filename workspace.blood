@@ -5,11 +5,11 @@ Workspace {
         "pkg/bsr_cpu",
         "pkg/bsr_plan",
         "pkg/bsr_cabi",
-        "pkg/bsr_vk_ffi",
+        "pkg/bsr_vk",
         "backends/vulkan",
         "backends/webgpu_wasm",
         "app/bloodsr_cli",
         "app/bsr_convert",
     ]
-    toolchain: "0.0.25"
+    toolchain: "0.0.30"
 }

@@ -1,6 +1,6 @@
 namespace bsr_cpu
 
-// Pure FP32 CPU reference interpreter for `.bsr` v1 models (Direct ops only).
+// Pure FP32 CPU reference interpreter for `.bsr` v1/v2 models (Direct + v2 ops).
 // Mirrors the GPU shaders' memory layouts, FP16 weights, FP32 accumulation, and epilogues.
 
 pub enum CpuError {
@@ -8,6 +8,7 @@ pub enum CpuError {
     UnsupportedOp { opcode: u16 },
     UnsupportedLayout { layout: u8 },
     BadShape,
+    Cancelled,
 }
 
 priv fn u16_at(b: [u8], off: u64) -> u16 {
@@ -40,8 +41,46 @@ priv fn load_vec_f32(blob: [u8], model: bsr_format.BsrModel, tid: u16, count: u6
         return out
     }
     let base = tensor_abs_offset(model, tid)
-    for i in 0..count {
+    let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let v = std.simd.f32x8.load(blob, base + i * 4u64)
+        let a = std.simd.f32x8.to_array(v)
+        let l: u64 = 0u64
+        while l < 8u64 {
+            out.push(a[l])
+            l += 1u64
+        }
+        i += 8u64
+    }
+    while i < count {
         out.push(f32_at(blob, base + i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+// Loads contiguous FP16 tensor data as FP32 using f16x8 -> f32x8 conversion.
+priv fn load_vec_f16(blob: [u8], model: bsr_format.BsrModel, tid: u16, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    if tid == bsr_format.NONE_ID {
+        for _ in 0..count { out.push(0.0f32) }
+        return out
+    }
+    let base = tensor_abs_offset(model, tid)
+    let i: u64 = 0u64
+    while i + 8u64 <= count {
+        let v = std.simd.f16x8.load(blob, base + i * 2u64).to_f32()
+        let a = std.simd.f32x8.to_array(v)
+        let l: u64 = 0u64
+        while l < 8u64 {
+            out.push(a[l])
+            l += 1u64
+        }
+        i += 8u64
+    }
+    while i < count {
+        out.push(f16_at(blob, base + i * 2u64))
+        i += 1u64
     }
     out
 }
@@ -71,20 +110,25 @@ priv fn decode_conv3x3_weights(
     let i4 = i / 4u64
     if layout == bsr_format.LAYOUT_CONV3X3_O4_HW_I4_4I4O {
         let o4 = o / 4u64
+        let w_mut = w.view_of_mut()
         for oc4 in 0..o4 {
             for khw in 0u64..9u64 {
                 for ic4 in 0..i4 {
                     let ic = ic4 * 4u64
                     let raw_blk = ((oc4 * 9u64 + khw) * i4 + ic4) * 16u64
+                    let a0 = std.simd.f32x8.to_array(
+                        std.simd.f16x8.load(blob, base + raw_blk * 2u64).to_f32())
+                    let a1 = std.simd.f32x8.to_array(
+                        std.simd.f16x8.load(blob, base + (raw_blk + 8u64) * 2u64).to_f32())
                     for il in 0u64..4u64 {
                         for ol in 0u64..4u64 {
-                            let raw_idx = raw_blk + il * 4u64 + ol
-                            let val = f16_at(blob, base + raw_idx * 2u64)
+                            let raw_off = il * 4u64 + ol
+                            let val = if raw_off < 8u64 { a0[raw_off] } else { a1[raw_off - 8u64] }
                             let oc = oc4 * 4u64 + ol
                             let oc8 = oc / 8u64
                             let lane = oc % 8u64
                             let cpu_idx = ((oc8 * 9u64 + khw) * i + ic + il) * 8u64 + lane
-                            w[cpu_idx] = val
+                            w_mut[cpu_idx] = val
                         }
                     }
                 }
@@ -92,22 +136,19 @@ priv fn decode_conv3x3_weights(
         }
     } else {
         if (o % 8u64) != 0u64 { fail .BadShape }
-        let o8_blocks = o / 8u64
-        for oc8 in 0..o8_blocks {
-            for khw in 0u64..9u64 {
-                for ic4 in 0..i4 {
-                    let ic = ic4 * 4u64
-                    let raw_blk = ((oc8 * 9u64 + khw) * i4 + ic4) * 32u64
-                    for il in 0u64..4u64 {
-                        for lane in 0u64..8u64 {
-                            let raw_idx = raw_blk + il * 8u64 + lane
-                            let val = f16_at(blob, base + raw_idx * 2u64)
-                            let cpu_idx = ((oc8 * 9u64 + khw) * i + ic + il) * 8u64 + lane
-                            w[cpu_idx] = val
-                        }
-                    }
-                }
-            }
+        // O8 raw layout [O/8][khw][I/4][4_in][8_out] is already identical to the CPU
+        // [oc8][khw][ic][8] SoA layout: widen linearly with f16x8 -> f32x8.
+        let total = o8 * 9u64 * i
+        let dst = w.view_of_mut()
+        let idx: u64 = 0u64
+        while idx + 8u64 <= total {
+            let v = std.simd.f16x8.load(blob, base + idx * 2u64).to_f32()
+            std.simd.f32x8.store_slice(v, mut dst, idx)
+            idx += 8u64
+        }
+        while idx < total {
+            dst[idx] = f16_at(blob, base + idx * 2u64)
+            idx += 1u64
         }
     }
     w
@@ -126,19 +167,24 @@ priv fn decode_conv1x1_weights(
     let base = tensor_abs_offset(model, op.weight_tid)
     let i4 = i / 4u64
     let o4 = o / 4u64
+    let w_mut = w.view_of_mut()
     for oc4 in 0..o4 {
         for ic4 in 0..i4 {
             let raw_blk = (oc4 * i4 + ic4) * 16u64
+            let a0 = std.simd.f32x8.to_array(
+                std.simd.f16x8.load(blob, base + raw_blk * 2u64).to_f32())
+            let a1 = std.simd.f32x8.to_array(
+                std.simd.f16x8.load(blob, base + (raw_blk + 8u64) * 2u64).to_f32())
             for il in 0u64..4u64 {
                 for ol in 0u64..4u64 {
-                    let raw_idx = raw_blk + il * 4u64 + ol
-                    let val = f16_at(blob, base + raw_idx * 2u64)
+                    let raw_off = il * 4u64 + ol
+                    let val = if raw_off < 8u64 { a0[raw_off] } else { a1[raw_off - 8u64] }
                     let oc = oc4 * 4u64 + ol
                     let oc8 = oc / 8u64
                     let lane = oc % 8u64
                     let ic = ic4 * 4u64 + il
                     let cpu_idx = (oc8 * i + ic) * 8u64 + lane
-                    w[cpu_idx] = val
+                    w_mut[cpu_idx] = val
                 }
             }
         }
@@ -158,17 +204,22 @@ priv fn decode_tail_weights(
     let w: Vec<f32> = Vec.filled<f32>(9u64 * i * 16u64, 0.0f32)
     let base = tensor_abs_offset(model, op.weight_tid)
     let i4 = i / 4u64
+    let w_mut = w.view_of_mut()
     for s in 0u64..4u64 {
         for khw in 0u64..9u64 {
             for ic4 in 0..i4 {
                 let raw_blk = ((s * 9u64 + khw) * i4 + ic4) * 16u64
+                let a0 = std.simd.f32x8.to_array(
+                    std.simd.f16x8.load(blob, base + raw_blk * 2u64).to_f32())
+                let a1 = std.simd.f32x8.to_array(
+                    std.simd.f16x8.load(blob, base + (raw_blk + 8u64) * 2u64).to_f32())
                 for il in 0u64..4u64 {
                     for rgba in 0u64..4u64 {
-                        let raw_idx = raw_blk + il * 4u64 + rgba
-                        let val = f16_at(blob, base + raw_idx * 2u64)
+                        let raw_off = il * 4u64 + rgba
+                        let val = if raw_off < 8u64 { a0[raw_off] } else { a1[raw_off - 8u64] }
                         let ic = ic4 * 4u64 + il
                         let cpu_idx = ((khw * i + ic) * 16u64) + s * 4u64 + rgba
-                        w[cpu_idx] = val
+                        w_mut[cpu_idx] = val
                     }
                 }
             }
@@ -224,17 +275,76 @@ priv fn run_input_preprocess(
         mean_b = f32_at(blob, norm_base + 8u64)
         in_scale = f32_at(blob, norm_base + 16u64)
     }
+    let inv255 = 1.0f32 / 255.0f32
+    let v_inv255 = std.simd.f32x8.splat(inv255)
+    let v_mr = std.simd.f32x8.splat(mean_r)
+    let v_mg = std.simd.f32x8.splat(mean_g)
+    let v_mb = std.simd.f32x8.splat(mean_b)
+    let v_scale = std.simd.f32x8.splat(in_scale)
+    let v_zero = std.simd.f32x8.splat(0.0f32)
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let r_arr: [f32; 8] = [0.0f32; 8]
+        let g_arr: [f32; 8] = [0.0f32; 8]
+        let b_arr: [f32; 8] = [0.0f32; 8]
+        let l: u64 = 0u64
+        while l < 8u64 {
+            let px = i + l
+            r_arr[l] = rgb[px * 3u64].to_f32()
+            g_arr[l] = rgb[px * 3u64 + 1u64].to_f32()
+            b_arr[l] = rgb[px * 3u64 + 2u64].to_f32()
+            l += 1u64
+        }
+        let r8 = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(
+                std.simd.f32x8.mul(std.simd.f32x8.from_array(r_arr), v_inv255), v_mr),
+            v_scale)
+        let g8 = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(
+                std.simd.f32x8.mul(std.simd.f32x8.from_array(g_arr), v_inv255), v_mg),
+            v_scale)
+        let b8 = std.simd.f32x8.mul(
+            std.simd.f32x8.sub(
+                std.simd.f32x8.mul(std.simd.f32x8.from_array(b_arr), v_inv255), v_mb),
+            v_scale)
+        let ra = std.simd.f32x8.to_array(r8)
+        let ga = std.simd.f32x8.to_array(g8)
+        let ba = std.simd.f32x8.to_array(b8)
+        let p: u64 = 0u64
+        while p < 8u64 {
+            let idx = base + (i + p) * out_c
+            arena[idx] = ra[p]
+            arena[idx + 1u64] = ga[p]
+            arena[idx + 2u64] = ba[p]
+            arena[idx + 3u64] = 0.0f32
+            let c: u64 = 4u64
+            while c < out_c && ((idx + c) % 8u64) != 0u64 {
+                arena[idx + c] = 0.0f32
+                c += 1u64
+            }
+            while c + 8u64 <= out_c {
+                std.simd.f32x8.store_slice(v_zero, mut arena, idx + c)
+                c += 8u64
+            }
+            while c < out_c {
+                arena[idx + c] = 0.0f32
+                c += 1u64
+            }
+            p += 1u64
+        }
+        i += 8u64
+    }
     while i < n {
-        let r = rgb[i * 3u64].to_f32() * (1.0f32 / 255.0f32)
-        let g = rgb[i * 3u64 + 1u64].to_f32() * (1.0f32 / 255.0f32)
-        let b = rgb[i * 3u64 + 2u64].to_f32() * (1.0f32 / 255.0f32)
-        arena[base + i * out_c] = (r - mean_r) * in_scale
-        arena[base + i * out_c + 1u64] = (g - mean_g) * in_scale
-        arena[base + i * out_c + 2u64] = (b - mean_b) * in_scale
+        let r = rgb[i * 3u64].to_f32() * inv255
+        let g = rgb[i * 3u64 + 1u64].to_f32() * inv255
+        let b = rgb[i * 3u64 + 2u64].to_f32() * inv255
+        let idx = base + i * out_c
+        arena[idx] = (r - mean_r) * in_scale
+        arena[idx + 1u64] = (g - mean_g) * in_scale
+        arena[idx + 2u64] = (b - mean_b) * in_scale
         let c: u64 = 3u64
         while c < out_c {
-            arena[base + i * out_c + c] = 0.0f32
+            arena[idx + c] = 0.0f32
             c += 1u64
         }
         i += 1u64
@@ -250,7 +360,8 @@ priv fn run_conv3x3(
     op: bsr_format.OpDesc,
     width: u32,
     height: u32,
-) fails { CpuError } {
+    cancel_token: u64,
+) needs { bsr_plan.CancelCheck } fails { CpuError } {
     let w = decode_conv3x3_weights(blob, model, op)?
     let src_slot = model.slots[op.in_slot0.to_u64()]
     let dst_slot = model.slots[op.out_slot.to_u64()]
@@ -283,6 +394,9 @@ priv fn run_conv3x3(
         }
         let y: u64 = 0u64
         while y < H {
+            if (y & 7u64) == 0u64 && bsr_plan.CancelCheck.is_cancelled(cancel_token) {
+                fail .Cancelled
+            }
             let x: u64 = 0u64
             while x < W {
                 let acc = std.simd.f32x8.from_array(bias8)
@@ -342,7 +456,8 @@ priv fn run_conv1x1(
     op: bsr_format.OpDesc,
     width: u32,
     height: u32,
-) fails { CpuError } {
+    cancel_token: u64,
+) needs { bsr_plan.CancelCheck } fails { CpuError } {
     if model.tensors[op.weight_tid.to_u64()].layout != bsr_format.LAYOUT_CONV1X1_O4_I4_4I4O {
         fail .UnsupportedLayout { layout: model.tensors[op.weight_tid.to_u64()].layout }
     }
@@ -376,6 +491,9 @@ priv fn run_conv1x1(
         }
         let y: u64 = 0u64
         while y < H {
+            if (y & 7u64) == 0u64 && bsr_plan.CancelCheck.is_cancelled(cancel_token) {
+                fail .Cancelled
+            }
             let x: u64 = 0u64
             while x < W {
                 let out_pix = dst_base + (y * W + x) * out_c + oc0
@@ -438,7 +556,8 @@ priv fn run_tail(
     mut out_rgba: Vec<u8>,
     width: u32,
     height: u32,
-) fails { CpuError } {
+    cancel_token: u64,
+) needs { bsr_plan.CancelCheck } fails { CpuError } {
     let t = model.tensors[op.weight_tid.to_u64()]
     if t.layout != bsr_format.LAYOUT_TAIL_PIXSHUFFLE2X_RGBA {
         fail .UnsupportedLayout { layout: t.layout }
@@ -461,6 +580,9 @@ priv fn run_tail(
     let add_skip = (op.epilogue_flags & bsr_format.EPI_ADD_NEAREST2X_INPUT) != 0u8 && op.in_slot1 != bsr_format.NONE_ID
     let y: u64 = 0u64
     while y < H {
+        if (y & 7u64) == 0u64 && bsr_plan.CancelCheck.is_cancelled(cancel_token) {
+            fail .Cancelled
+        }
         let x: u64 = 0u64
         while x < W {
             let acc0 = std.simd.f32x8.from_array([
@@ -492,17 +614,32 @@ priv fn run_tail(
                     }
                 }
             }
-            let v0 = std.simd.f32x8.to_array(acc0)
-            let v1 = std.simd.f32x8.to_array(acc1)
-            let vals = [0.0f32; 16]
-            for i in 0..8u64 { vals[i] = v0[i]; vals[i + 8u64] = v1[i] }
             let skip_r = if add_skip { rgb[(y * W + x) * 3u64].to_f32() * (1.0f32 / 255.0f32) } else { 0.0f32 }
             let skip_g = if add_skip { rgb[(y * W + x) * 3u64 + 1u64].to_f32() * (1.0f32 / 255.0f32) } else { 0.0f32 }
             let skip_b = if add_skip { rgb[(y * W + x) * 3u64 + 2u64].to_f32() * (1.0f32 / 255.0f32) } else { 0.0f32 }
+            let v_scale = std.simd.f32x8.splat(out_scale)
+            let v_mean = std.simd.f32x8.from_array([
+                out_mean_r, out_mean_g, out_mean_b, 0.0f32,
+                out_mean_r, out_mean_g, out_mean_b, 0.0f32,
+            ])
+            let v_skip = std.simd.f32x8.from_array([
+                skip_r, skip_g, skip_b, 0.0f32,
+                skip_r, skip_g, skip_b, 0.0f32,
+            ])
+            let v_lo = std.simd.f32x8.splat(0.0f32)
+            let v_hi = std.simd.f32x8.splat(1.0f32)
+            let o0 = std.simd.f32x8.add(std.simd.f32x8.fma(acc0, v_scale, v_mean), v_skip)
+            let o1 = std.simd.f32x8.add(std.simd.f32x8.fma(acc1, v_scale, v_mean), v_skip)
+            let c0 = std.simd.f32x8.to_array(
+                std.simd.f32x8.max(v_lo, std.simd.f32x8.min(v_hi, o0)))
+            let c1 = std.simd.f32x8.to_array(
+                std.simd.f32x8.max(v_lo, std.simd.f32x8.min(v_hi, o1)))
+            let vals = [0.0f32; 16]
+            for i in 0..8u64 { vals[i] = c0[i]; vals[i + 8u64] = c1[i] }
             for s in 0u64..4u64 {
-                let sr = vals[s * 4u64] * out_scale + out_mean_r + skip_r
-                let sg = vals[s * 4u64 + 1u64] * out_scale + out_mean_g + skip_g
-                let sb = vals[s * 4u64 + 2u64] * out_scale + out_mean_b + skip_b
+                let sr = vals[s * 4u64]
+                let sg = vals[s * 4u64 + 1u64]
+                let sb = vals[s * 4u64 + 2u64]
                 let dx = x * 2u64 + (s & 1u64)
                 let dy = y * 2u64 + (s >> 1u64)
                 let out_idx = (dy * out_w + dx) * 4u64
@@ -517,19 +654,210 @@ priv fn run_tail(
     }
 }
 
+// ---------------------------------------------------------------------------
+// .bsr v2 operators (OP_DWCONV_PARTIAL, OP_SIMPLE_GATE)
+// ---------------------------------------------------------------------------
+
+// Converts contiguous [active_c][k][k] FP16 weights to CPU [k*k][active_c] FP32
+// so execution can load 8 channels with f32x8 for each kernel tap.
+priv fn decode_dwconv_weights(
+    blob: [u8],
+    model: bsr_format.BsrModel,
+    op: bsr_format.OpDesc,
+) -> Vec<f32> fails { CpuError } {
+    let active = op.active_c.to_u64()
+    let k = op.kernel_size.to_u64()
+    if active == 0u64 || (k != 5u64 && k != 7u64 && k != 9u64) { fail .BadShape }
+    let k2 = k * k
+    let wt = model.tensors[op.weight_tid.to_u64()]
+    if wt.layout != bsr_format.LAYOUT_DWCONV_PARTIAL_F16 {
+        fail .UnsupportedLayout { layout: wt.layout }
+    }
+    let out: Vec<f32> = Vec.filled<f32>(k2 * active, 0.0f32)
+    let out_mut = out.view_of_mut()
+    let base = tensor_abs_offset(model, op.weight_tid)
+    let c: u64 = 0u64
+    while c < active {
+        let row_base = base + c * k2 * 2u64
+        let t: u64 = 0u64
+        while t + 8u64 <= k2 {
+            let v = std.simd.f16x8.load(blob, row_base + t * 2u64).to_f32()
+            let a = std.simd.f32x8.to_array(v)
+            let j: u64 = 0u64
+            while j < 8u64 {
+                out_mut[(t + j) * active + c] = a[j]
+                j += 1u64
+            }
+            t += 8u64
+        }
+        while t < k2 {
+            out_mut[t * active + c] = f16_at(blob, row_base + t * 2u64)
+            t += 1u64
+        }
+        c += 1u64
+    }
+    out
+}
+
+priv fn run_dwconv_partial(
+    blob: [u8],
+    model: bsr_format.BsrModel,
+    mut arena: Vec<f32>,
+    group_off: [u64; 32],
+    op: bsr_format.OpDesc,
+    width: u32,
+    height: u32,
+    cancel_token: u64,
+) needs { bsr_plan.CancelCheck } fails { CpuError } {
+    let active = op.active_c.to_u64()
+    let total = if op.total_c != 0u16 { op.total_c.to_u64() } else { op.in_c_pad.to_u64() }
+    let k = op.kernel_size.to_u64()
+    if active == 0u64 || (active % 8u64) != 0u64 ||
+       total == 0u64 || (total % 8u64) != 0u64 || active > total ||
+       (k != 5u64 && k != 7u64 && k != 9u64) {
+        fail .BadShape
+    }
+    let clamp_max = op.alpha
+    if clamp_max != clamp_max || clamp_max < 0.0f32 { fail .BadShape }
+    if op.weight_tid == bsr_format.NONE_ID || op.bias_tid == bsr_format.NONE_ID {
+        fail .BadShape
+    }
+    let bt = model.tensors[op.bias_tid.to_u64()]
+    if bt.layout != bsr_format.LAYOUT_VEC_F16 {
+        fail .UnsupportedLayout { layout: bt.layout }
+    }
+    let w = decode_dwconv_weights(blob, model, op)?
+    let bias = load_vec_f16(blob, model, op.bias_tid, active)
+    let src_slot = model.slots[op.in_slot0.to_u64()]
+    let dst_slot = model.slots[op.out_slot.to_u64()]
+    let src_base = group_off[src_slot.alias_group.to_u64()]
+    let dst_base = group_off[dst_slot.alias_group.to_u64()]
+    let W = width.to_u64()
+    let H = height.to_u64()
+    let k2 = k * k
+    let half_k = k / 2u64
+    let wv = w.view_of()
+    let bv = bias.view_of()
+    let v_lo = std.simd.f32x8.splat(-clamp_max)
+    let v_hi = std.simd.f32x8.splat(clamp_max)
+    let y: u64 = 0u64
+    while y < H {
+        if (y & 7u64) == 0u64 && bsr_plan.CancelCheck.is_cancelled(cancel_token) {
+            fail .Cancelled
+        }
+        let x: u64 = 0u64
+        while x < W {
+            let src_pix = src_base + (y * W + x) * total
+            let dst_pix = dst_base + (y * W + x) * total
+            let c: u64 = 0u64
+            while c < active {
+                let acc = std.simd.f32x8.load_slice(bv, c)
+                let ky: u64 = 0u64
+                while ky < k {
+                    let iy_i = y.to_i64() + ky.to_i64() - half_k.to_i64()
+                    if iy_i >= 0i64 && iy_i < H.to_i64() {
+                        let iy = iy_i.to_u64()
+                        let kx: u64 = 0u64
+                        while kx < k {
+                            let ix_i = x.to_i64() + kx.to_i64() - half_k.to_i64()
+                            if ix_i >= 0i64 && ix_i < W.to_i64() {
+                                let ix = ix_i.to_u64()
+                                let src_idx = src_base + (iy * W + ix) * total + c
+                                let xv = std.simd.f32x8.load_slice(arena.view_of(), src_idx)
+                                let w8 = std.simd.f32x8.load_slice(wv, (ky * k + kx) * active + c)
+                                acc = std.simd.f32x8.fma(xv, w8, acc)
+                            }
+                            kx += 1u64
+                        }
+                    }
+                    ky += 1u64
+                }
+                acc = std.simd.f32x8.max(v_lo, std.simd.f32x8.min(v_hi, acc))
+                std.simd.f32x8.store_slice(acc, mut arena, dst_pix + c)
+                c += 8u64
+            }
+            // Pass-through channels [active, total_c).
+            let c2: u64 = active
+            while c2 + 8u64 <= total {
+                let v = std.simd.f32x8.load_slice(arena.view_of(), src_pix + c2)
+                std.simd.f32x8.store_slice(v, mut arena, dst_pix + c2)
+                c2 += 8u64
+            }
+            while c2 < total {
+                arena[dst_pix + c2] = arena[src_pix + c2]
+                c2 += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let _ = k2
+    let _ = blob
+    let _ = W
+    let _ = H
+}
+
+priv fn run_simple_gate(
+    model: bsr_format.BsrModel,
+    mut arena: Vec<f32>,
+    group_off: [u64; 32],
+    op: bsr_format.OpDesc,
+    width: u32,
+    height: u32,
+    cancel_token: u64,
+) needs { bsr_plan.CancelCheck } fails { CpuError } {
+    let total = op.in_c_pad.to_u64()
+    let half = op.out_c_pad.to_u64()
+    if total == 0u64 || (total % 16u64) != 0u64 || half != total / 2u64 {
+        fail .BadShape
+    }
+    if op.total_c != 0u16 && op.total_c.to_u64() != total { fail .BadShape }
+    let src_slot = model.slots[op.in_slot0.to_u64()]
+    let dst_slot = model.slots[op.out_slot.to_u64()]
+    let src_base = group_off[src_slot.alias_group.to_u64()]
+    let dst_base = group_off[dst_slot.alias_group.to_u64()]
+    let W = width.to_u64()
+    let H = height.to_u64()
+    let y: u64 = 0u64
+    while y < H {
+        if (y & 7u64) == 0u64 && bsr_plan.CancelCheck.is_cancelled(cancel_token) {
+            fail .Cancelled
+        }
+        let x: u64 = 0u64
+        while x < W {
+            let src_pix = src_base + (y * W + x) * total
+            let dst_pix = dst_base + (y * W + x) * half
+            let c: u64 = 0u64
+            while c < half {
+                let x1 = std.simd.f32x8.load_slice(arena.view_of(), src_pix + c)
+                let x2 = std.simd.f32x8.load_slice(arena.view_of(), src_pix + half + c)
+                let prod = std.simd.f32x8.mul(x1, x2)
+                std.simd.f32x8.store_slice(prod, mut arena, dst_pix + c)
+                c += 8u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let _ = W
+    let _ = H
+}
+
 priv fn clamp_u8(v: f32) -> u8 {
     let c = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
     (c * 255.0f32).round().to_u32().to_u8()
 }
 
-/// Runs a parsed `.bsr` model on an HxW RGB8 buffer. Returns RGBA8 at scale× resolution.
-pub fn run_rgba8(
+/// Runs a parsed `.bsr` model on an HxW RGB8 buffer, polling `cancel_token` via CancelCheck.
+/// Returns RGBA8 at scale× resolution; fails `Cancelled` without completing output.
+pub fn run_rgba8_cancelable(
     model: bsr_format.BsrModel,
     blob: [u8],
     rgb: [u8],
     width: u32,
     height: u32,
-) -> Vec<u8> fails { CpuError } {
+    cancel_token: u64,
+) -> Vec<u8> needs { bsr_plan.CancelCheck } fails { CpuError } {
     if width == 0u32 || height == 0u32 { fail .BadShape }
     let W = width.to_u64()
     let H = height.to_u64()
@@ -551,6 +879,8 @@ pub fn run_rgba8(
     for g in 0..model.header.num_phys_buffers.to_u64() {
         group_off[g] = total
         total += maxf[g]
+        let rem = total % 8u64
+        if rem != 0u64 { total += 8u64 - rem }
     }
     let arena: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
     let out_w = W * scale
@@ -558,19 +888,37 @@ pub fn run_rgba8(
     let out_rgba: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
 
     for op in model.ops {
+        if bsr_plan.CancelCheck.is_cancelled(cancel_token) { fail .Cancelled }
         if op.opcode == bsr_format.OP_INPUT_PREPROCESS {
             run_input_preprocess(blob, model, rgb, mut arena, group_off, op, width, height)
         } else if op.opcode == bsr_format.OP_CONV3X3_DIRECT {
-            run_conv3x3(blob, model, rgb, mut arena, group_off, op, width, height)?
+            run_conv3x3(blob, model, rgb, mut arena, group_off, op, width, height, cancel_token)?
         } else if op.opcode == bsr_format.OP_CONV1X1 {
-            run_conv1x1(blob, model, mut arena, group_off, op, width, height)?
+            run_conv1x1(blob, model, mut arena, group_off, op, width, height, cancel_token)?
         } else if op.opcode == bsr_format.OP_CONV3X3_PIXSHUFFLE2X_OUT {
-            run_tail(blob, model, rgb, arena, group_off, op, mut out_rgba, width, height)?
+            run_tail(blob, model, rgb, arena, group_off, op, mut out_rgba, width, height, cancel_token)?
+        } else if op.opcode == bsr_format.OP_DWCONV_PARTIAL {
+            run_dwconv_partial(blob, model, mut arena, group_off, op, width, height, cancel_token)?
+        } else if op.opcode == bsr_format.OP_SIMPLE_GATE {
+            run_simple_gate(model, mut arena, group_off, op, width, height, cancel_token)?
         } else {
             fail .UnsupportedOp { opcode: op.opcode }
         }
     }
     out_rgba
+}
+
+/// Non-cancelable wrapper (delegates with the pure `NeverCancel` layer).
+pub fn run_rgba8(
+    model: bsr_format.BsrModel,
+    blob: [u8],
+    rgb: [u8],
+    width: u32,
+    height: u32,
+) -> Vec<u8> fails { CpuError } {
+    provide { bsr_plan.NeverCancel } {
+        run_rgba8_cancelable(model, blob, rgb, width, height, 0u64)?
+    }
 }
 
 pub fn run_bsr_blob(blob: [u8], rgb: [u8], width: u32, height: u32) -> Vec<u8> fails { CpuError } {

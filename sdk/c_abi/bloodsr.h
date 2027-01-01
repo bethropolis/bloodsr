@@ -10,8 +10,9 @@
  * BSR_ERR_BUSY). Engine lifecycle and model load/destroy calls are not internally serialized;
  * callers must not destroy an engine while another thread is using it, and should externally
  * synchronize concurrent load/destroy operations on the same engine. Buffers and models passed to
- * bsr_upscale_rgba8 must remain valid for the duration of the call. The progress callback runs
- * synchronously on the calling thread and must not re-enter the same engine or call bsr_destroy.
+ * bsr_upscale_rgba8 / bsr_upscale_rgba8_ex must remain valid for the duration of the call. The
+ * progress callback runs synchronously on the calling thread and must not re-enter the same engine
+ * or call bsr_destroy. Cancellation tokens may be cancelled from any thread while an upscale runs.
  */
 #ifndef BLOODSR_H
 #define BLOODSR_H
@@ -29,6 +30,7 @@ extern "C" {
 
 typedef struct BsrEngine BsrEngine;
 typedef struct BsrModel BsrModel;
+typedef struct BsrCancelToken BsrCancelToken;
 
 /* Status codes (0 = success, negative = error). */
 enum {
@@ -45,7 +47,8 @@ enum {
     BSR_ERR_BUSY = -10,
     BSR_ERR_INVALID_HANDLE = -11,
     BSR_ERR_IO = -12,
-    BSR_ERR_SELF_TEST = -13
+    BSR_ERR_SELF_TEST = -13,
+    BSR_ERR_CANCELLED = -14
 };
 
 /* Backend selection. AUTO uses Vulkan when available and falls back to the CPU oracle. */
@@ -128,6 +131,37 @@ typedef struct BsrConfig {
     0u, BSR_ALPHA_OPAQUE, 0u, 0u, 0u, (BsrProgressFn)0, (void *)0, (const char *)0 \
 }
 
+/*
+ * Lock-free cancellation token. Create one per upscale request (or reuse sequentially after
+ * bsr_cancel_token_reset). bsr_cancel_token_cancel is thread-safe, lock-free, idempotent, and
+ * safe on NULL; bsr_cancel_token_is_cancelled returns 0 or 1 (0 on NULL).
+ * bsr_cancel_token_destroy is safe on NULL, but callers must destroy a token only after no thread
+ * is inside bsr_upscale_rgba8_ex (or bsr_upscale_rgba8) or bsr_cancel_token_cancel using it.
+ */
+BsrCancelToken *bsr_cancel_token_create(void);
+void bsr_cancel_token_cancel(BsrCancelToken *token);
+int32_t bsr_cancel_token_is_cancelled(const BsrCancelToken *token);
+void bsr_cancel_token_reset(BsrCancelToken *token);
+void bsr_cancel_token_destroy(BsrCancelToken *token);
+
+/*
+ * Extensible per-call options for bsr_upscale_rgba8_ex. Set struct_size = sizeof(BsrUpscaleOptions)
+ * (or use BSR_UPSCALE_OPTIONS_INIT). Fields left zero/NULL use the engine configuration defaults.
+ * Extra trailing fields in larger future structs are ignored by this ABI version.
+ */
+typedef struct BsrUpscaleOptions {
+    uint32_t struct_size;
+    uint32_t tile_size_override; /* 0 = use engine config */
+    BsrCancelToken *cancel_token; /* NULL = not cancelable */
+    BsrProgressFn progress;       /* NULL = use engine config */
+    void *progress_user_data;
+} BsrUpscaleOptions;
+
+#define BSR_UPSCALE_OPTIONS_INIT { \
+    (uint32_t)sizeof(BsrUpscaleOptions), 0u, (BsrCancelToken *)0, \
+    (BsrProgressFn)0, (void *)0 \
+}
+
 /* ABI version implemented by this library (currently 1). */
 uint32_t bsr_abi_version(void);
 
@@ -175,6 +209,25 @@ int32_t bsr_upscale_rgba8(BsrEngine *engine, const BsrModel *model,
                           const uint8_t *rgba_in, uint32_t width, uint32_t height,
                           uint8_t *rgba_out, size_t out_cap,
                           uint32_t *out_width, uint32_t *out_height);
+
+/*
+ * Extensible upscale entry point. Same buffer/argument contract as bsr_upscale_rgba8, plus
+ * optional per-call tile override, cancellation token, and progress callback override. Passing
+ * NULL options is identical to bsr_upscale_rgba8. A per-call non-NULL progress overrides the
+ * engine callback for this call only (no mutation of engine defaults).
+ *
+ * Cancellation: if options->cancel_token is already cancelled before the call, returns
+ * BSR_ERR_CANCELLED immediately before copying the input or entering a backend. If cancelled
+ * mid-upscale (from another thread or a progress callback), returns BSR_ERR_CANCELLED promptly.
+ * On BSR_ERR_CANCELLED, rgba_out contents are indeterminate, BSR_PROGRESS_DONE is not emitted,
+ * bsr_last_error() reports "upscale cancelled", and the engine/model remain clean and
+ * immediately reusable (no BSR_ERR_BUSY leak).
+ */
+int32_t bsr_upscale_rgba8_ex(BsrEngine *engine, const BsrModel *model,
+                             const uint8_t *rgba_in, uint32_t width, uint32_t height,
+                             uint8_t *rgba_out, size_t out_cap,
+                             uint32_t *out_width, uint32_t *out_height,
+                             const BsrUpscaleOptions *options);
 
 /*
  * Runs the tiny 8x8 driver canary embedded in the model's Zone 2 metadata

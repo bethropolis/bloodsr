@@ -7,7 +7,8 @@ accumulation and activation) and returns an RGBA8 uint8 output image plus the fu
 float32 RGB output before clamp.
 
 Supported opcodes: OP_INPUT_PREPROCESS (5), OP_CONV3X3_DIRECT (1), OP_CONV1X1 (3),
-OP_CONV3X3_PIXSHUFFLE2X_OUT (4). Winograd (2) is intentionally refused until Milestone 3.
+OP_CONV3X3_PIXSHUFFLE2X_OUT (4), plus `.bsr` v2 OP_DWCONV_PARTIAL (16) and
+OP_SIMPLE_GATE (17). Winograd (2) is intentionally refused until Milestone 3.
 """
 
 from __future__ import annotations
@@ -38,7 +39,9 @@ try:
         OP_CONV3X3_DIRECT,
         OP_CONV3X3_PIXSHUFFLE2X_OUT,
         OP_CONV3X3_WINOGRAD_F2X2,
+        OP_DWCONV_PARTIAL,
         OP_INPUT_PREPROCESS,
+        OP_SIMPLE_GATE,
         parse_and_verify_bsr,
     )
 except ImportError:
@@ -61,7 +64,9 @@ except ImportError:
         OP_CONV3X3_DIRECT,
         OP_CONV3X3_PIXSHUFFLE2X_OUT,
         OP_CONV3X3_WINOGRAD_F2X2,
+        OP_DWCONV_PARTIAL,
         OP_INPUT_PREPROCESS,
+        OP_SIMPLE_GATE,
         parse_and_verify_bsr,
     )
 
@@ -130,7 +135,12 @@ def _conv3x3(x: np.ndarray, w: np.ndarray, bias: np.ndarray | None) -> np.ndarra
     return out
 
 
-def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] | None = None) -> Tuple[np.ndarray, np.ndarray]:
+def run_bsr_fp32(
+    blob: bytes,
+    rgb_u8: np.ndarray,
+    trace: Dict[int, np.ndarray] | None = None,
+    f16_storage: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
     """Runs a parsed `.bsr` blob on an HxWx3 uint8 RGB image.
 
     Returns `(rgba8_out, rgb_f32_preclamp)` where `rgba8_out` is H2xW2x4 uint8 and
@@ -145,6 +155,11 @@ def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] |
 
     slot_desc = {s.slot_id: s for s in parsed["slots"]}
     bufs: Dict[int, np.ndarray] = {}
+
+    def _store(arr: np.ndarray) -> np.ndarray:
+        if f16_storage:
+            return arr.astype(np.float16).astype(np.float64)
+        return arr
     raw_rgba = np.zeros((in_h, in_w, 4), dtype=np.uint8)
     raw_rgba[..., :3] = rgb_u8
     raw_rgba[..., 3] = 255
@@ -164,7 +179,7 @@ def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] |
                 in_scale = norm[4]
                 px[..., :3] = (px[..., :3] - in_mean) * in_scale
             px[..., 3] = 0.0
-            bufs[op.out_slot] = px
+            bufs[op.out_slot] = _store(px)
 
         elif op.opcode == OP_CONV3X3_DIRECT:
             x = bufs[op.in_slot0]
@@ -179,7 +194,7 @@ def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] |
             elif op.epilogue_flags & EPI_ADD_SRC1:
                 skip = bufs[op.in_slot1]
                 out = out + skip[: out.shape[0], : out.shape[1], : out.shape[2]]
-            bufs[op.out_slot] = out
+            bufs[op.out_slot] = _store(out)
 
         elif op.opcode == OP_CONV1X1:
             x = bufs[op.in_slot0]
@@ -192,7 +207,7 @@ def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] |
                 acc += _tensor_f32(parsed, op.bias_tid).reshape(-1)[: op.out_c_pad]
             acc += x @ w.T
             acc = _apply_activation(acc, op.act_kind, op.aux_param_tid, parsed)
-            bufs[op.out_slot] = acc
+            bufs[op.out_slot] = _store(acc)
 
         elif op.opcode == OP_CONV3X3_PIXSHUFFLE2X_OUT:
             x = bufs[op.in_slot0]
@@ -237,6 +252,33 @@ def run_bsr_fp32(blob: bytes, rgb_u8: np.ndarray, trace: Dict[int, np.ndarray] |
                 out_rgba_u8[py::2, pxx::2, 3] = 255
             preclamp = out_rgb_f
             bufs[op.out_slot] = out_rgba_u8
+
+        elif op.opcode == OP_DWCONV_PARTIAL:
+            x = bufs[op.in_slot0]
+            total = op.total_c if op.total_c else op.in_c_pad
+            active = op.active_c
+            k = op.kernel_size
+            w_raw = _tensor_bytes(parsed, op.weight_tid)
+            w = np.frombuffer(w_raw, dtype="<f2").astype(np.float64).reshape(active, k, k)
+            b_raw = _tensor_bytes(parsed, op.bias_tid)
+            bias = np.frombuffer(b_raw, dtype="<f2").astype(np.float64).reshape(active)
+            out = x[..., :total].astype(np.float64).copy()
+            pad = k // 2
+            xp = np.pad(x[..., :active], ((pad, pad), (pad, pad), (0, 0)), mode="constant")
+            acc = np.zeros((x.shape[0], x.shape[1], active), dtype=np.float64)
+            for ky in range(k):
+                for kx in range(k):
+                    acc += xp[ky : ky + x.shape[0], kx : kx + x.shape[1], :] * w[:, ky, kx].reshape(1, 1, active)
+            acc += bias.reshape(1, 1, active)
+            acc = np.clip(acc, -op.alpha, op.alpha)
+            out[..., :active] = acc
+            bufs[op.out_slot] = _store(out)
+
+        elif op.opcode == OP_SIMPLE_GATE:
+            x = bufs[op.in_slot0]
+            total = op.total_c if op.total_c else op.in_c_pad
+            half = total // 2
+            bufs[op.out_slot] = _store(x[..., :half] * x[..., half:total])
 
         elif op.opcode == OP_CONV3X3_WINOGRAD_F2X2:
             if _tensor_bytes(parsed, op.weight_tid):

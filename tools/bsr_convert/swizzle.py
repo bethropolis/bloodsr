@@ -1,4 +1,4 @@
-"""Pre-swizzled GPU weight packers for all 6 .bsr v1 layouts."""
+"""Pre-swizzled GPU weight packers for .bsr v1 layouts and v2 scalar FP16 tensors."""
 
 from __future__ import annotations
 
@@ -126,3 +126,17 @@ def pack_tail_pixshuffle2x_rgba(
         np.ascontiguousarray(b_perm.reshape(-1), dtype="<f4").tobytes(),
         (16, i_pad, 3, 3),
     )
+
+
+def pack_dwconv_partial_f16(weight_active_k_k: np.ndarray) -> Tuple[bytes, Tuple[int, int, int, int]]:
+    """LAYOUT 6: DWCONV_PARTIAL_F16 -> contiguous [active_c][k][k] FP16."""
+    w = np.asarray(weight_active_k_k, dtype=np.float32)
+    assert w.ndim == 3 and w.shape[1] == w.shape[2] and w.shape[1] in (5, 7, 9)
+    active, k, _ = w.shape
+    return np.ascontiguousarray(w, dtype="<f2").tobytes(), (active, k, k, 1)
+
+
+def pack_vec_f16(vec: np.ndarray) -> Tuple[bytes, int]:
+    """LAYOUT 7: VEC_F16 -> contiguous [C] FP16 (bias for DWCONV_PARTIAL)."""
+    v = np.asarray(vec, dtype=np.float32).reshape(-1)
+    return np.ascontiguousarray(v, dtype="<f2").tobytes(), v.shape[0]
